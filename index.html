@@ -2934,7 +2934,12 @@ function renderRowingStatus(tempF) {
     + 'and counts once it is over.';
   const ZONE_RULES = {
     winter: '<strong>Eight Oar Rule:</strong> Quads (4x) and Eights (8+) only. Each rower must be certified by the Captain of Winter Rowing, wear over-the-shoulder auto-inflate life jackets, and have signed a Winter Rowing waiver. Two-boat minimum.',
-    fourOar: '<strong>Four Oar Rule:</strong> No singles or pairs for Tier 1 or 2. Tier 3 may row 2x/4+/- with auto-inflate life jackets.',
+    // As its boat table says, tier by tier. Until 27 Nov 2026 it read "No
+    // singles or pairs for Tier 1 or 2. Tier 3 may row 2x/4+/- with
+    // auto-inflate life jackets": life jackets in fours, which the club does
+    // not ask for (Emre), and singles and pairs for Tier 3, which the table
+    // does not allow.
+    fourOar: '<strong>Four Oar Rule:</strong> No singles or pairs for anyone. Tier 1 may row 4x and 8+, with a launch. Tier 2 may row 4+, 4- and above. Tier 3 may also row 2x, with auto-inflate life jackets. No life jackets required in 4+, 4-, 4x or 8+.',
     coldWater: 'Tier 1 may row 4+, 4- and above. Tier 2 may row 2x and above. Tier 3 may row all boats. No life jackets required.',
     // Names the rule that is (not) in force rather than declaring the
     // conditions "normal": the page knows the water temperature, not whether

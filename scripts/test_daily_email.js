@@ -2240,6 +2240,29 @@ test('site: every zone shows "Allowed", never Row/Go/Clear, with the not-a-go-ah
   assert.ok(/No temperature restrictions/.test(els['rule-banner'].innerHTML));
 });
 
+test('site: the Four Oar Rule in words says what its boat table says - life jackets only in a 2x', () => {
+  // Until 27 Nov 2026 the words asked for life jackets in fours, which the
+  // club does not (Emre), and let Tier 3 row singles and pairs, which the
+  // table does not.
+  const { site, els } = loadSite(Date.now());
+  site.state.allHistory = historyAtTemp(45);
+  site.state.riverLevel = 3;
+  site.renderRowingStatus(45);
+  const words = els['rowing-notes'].innerHTML.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ');
+  assert.ok(words.includes('Four Oar Rule: No singles or pairs for anyone. Tier 1 may row 4x and 8+, with a launch. ' +
+    'Tier 2 may row 4+, 4- and above. Tier 3 may also row 2x, with auto-inflate life jackets. No life jackets required in 4+, 4-, 4x or 8+.'), words);
+  // The table, tier by tier: what each may row, and its notes. (As JSON: the
+  // page's arrays are from its own sandbox.)
+  const json = (x) => JSON.parse(JSON.stringify(x));
+  const allowed = json(logic.ZONE_TIERS.fourOar.map(t => t.boats.filter(b => b.s === 'go').map(b => b.name + (b.note ? ` (${b.note})` : ''))));
+  assert.deepStrictEqual(allowed, [['4x / 8+ (w/ launch)'], ['4+ / 4-', '4x / 8+'], ['2x (Life jackets req.)', '4+ / 4-', '4x / 8+']],
+    'the table changed: change the words with it');
+  // Nowhere else in the table, for any zone but Winter Rowing, are life jackets asked for.
+  const jackets = json(['fourOar', 'coldWater', 'normal'].flatMap(z => json(logic.ZONE_TIERS[z]).flatMap(t => t.boats
+    .filter(b => /life jacket/i.test(b.note || '')).map(b => `${z} ${t.name.split(' ')[1]} ${b.name}`))));
+  assert.deepStrictEqual(jackets, ['fourOar 3 2x']);
+});
+
 test('site: the river panel labels permitted boats "Allowed"', () => {
   const { site, els } = loadSite(Date.now());
   site.renderFloodGrid(3);
