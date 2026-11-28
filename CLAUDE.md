@@ -99,12 +99,14 @@ colder, only after **three mornings in a row** on the other side of its line.
 - `camera/` - `snapshot_service.js`, the Pis' service (systemd unit
   `nhrc-camera.service`, installed in `/opt/nhrc-camera`, a main Pi and a
   standby that takes over); `cloudflare_worker.js` (the dock photo, water
-  readings every 15 minutes, the Pis' check-ins, the timelapse); the Mac's
+  readings every 15 minutes, the daily email's start at 1 AM, the Pis'
+  check-ins, the timelapse); the Mac's
   hourly Pi check (`pi_check.sh`, writing `.pi-health/`, never committed).
 - `data.json`, `history.json` - the water readings, committed by the bot.
   Never reformat `history.json` (jq's layout, over 1 MB).
 - `.github/workflows/` - `tests.yml` (every push and every evening),
-  `daily_email.yml` (1 AM, every day but during Winter Rowing), `fetch_temp.yml` (every
+  `daily_email.yml` (1 AM, started by the Worker, its schedule a backup; every
+  day but during Winter Rowing), `fetch_temp.yml` (every
   30 minutes), `timelapse.yml` (evenings and 6:30 AM).
 
 ## How changes go live

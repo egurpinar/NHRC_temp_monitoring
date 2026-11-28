@@ -278,7 +278,7 @@ test('the email job: when the tests, the build or the send failed - not on a dry
   const cond = /\n {8}if: >-\n((?: {10}.*\n)+)/.exec(s);
   assert.ok(cond, s);
   assert.strictEqual(cond[1].replace(/\s+/g, ' ').trim(),
-    "failure() && steps.gate.outputs.proceed == 'true' && github.event.inputs.dry_run != 'true' && " +
+    "failure() && steps.gate.outputs.proceed == 'true' && steps.mode.outputs.send == 'true' && " +
     "steps.due.outputs.paused != 'true' && " +
     "(steps.tests.outcome == 'failure' || steps.build.outcome == 'failure' || steps.send.outcome == 'failure')");
   assert.ok(/\n {10}BUTTONDOWN_API_KEY: \$\{\{ secrets\.BUTTONDOWN_API_KEY \}\}\n/.test(s));

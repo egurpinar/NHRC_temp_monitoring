@@ -69,6 +69,21 @@
  *
  *   Settings -> Variables:      TIMELAPSE_SECRET (secret) - the same value as the
  *                               repository's TIMELAPSE_SECRET (GitHub Actions secret)
+ *
+ * ─── The daily email's start at 1 AM ────────────────────────────────────────
+ * The daily email is a GitHub job (.github/workflows/daily_email.yml), and
+ * GitHub's scheduler started its first run of the night 7 to 9.5 hours late
+ * from 23 to 27 November 2026 - on the 24th past the 5 AM cutoff, so there was
+ * no email. Runs started on request begin within seconds. So at the 1:00 AM
+ * Cron Trigger, boathouse time, the Worker asks GitHub to start the job (the
+ * input "nightly"), once a night, and asks again at each trigger until 4:45 if
+ * GitHub fails. The job's own schedule stays as a backup, and the job never
+ * sends a second email in a day, whoever starts it. /status says how the
+ * night's start went.
+ *
+ *   Settings -> Variables:      GITHUB_DISPATCH_TOKEN (secret) - a fine-grained GitHub
+ *                               token for this repository only, with Actions: Read and
+ *                               write and nothing else (camera/README.md)
  */
 
 const OBJECT_KEY = 'latest.jpg';
@@ -137,9 +152,14 @@ export default {
     return new Response('Method not allowed', { status: 405 });
   },
 
-  /** The Cron Trigger: a reading from the water sensor. */
+  /**
+   * The Cron Trigger, every 15 minutes: a reading from the water sensor, and
+   * from 1 AM the start of the night's email job. One waitUntil for both, run
+   * side by side: neither can hold up or stop the other.
+   */
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(pollSensor(env, controller && controller.scheduledTime ? controller.scheduledTime : Date.now()));
+    const when = controller && controller.scheduledTime ? controller.scheduledTime : Date.now();
+    ctx.waitUntil(Promise.allSettled([pollSensor(env, when), startDailyEmail(env, when)]));
   },
 };
 
@@ -529,8 +549,9 @@ async function handleStatus(env) {
   };
   const water = await waterStatus(env, now);
   const timelapse = await timelapseStatus(env);
+  const email = await emailStatus(env);
   if (!object) {
-    return json({ ok: false, reason: 'no snapshot has ever been uploaded', pis, water, timelapse }, 404);
+    return json({ ok: false, reason: 'no snapshot has ever been uploaded', pis, water, timelapse, email }, 404);
   }
   const meta = object.customMetadata || {};
   const capturedAt = meta.capturedAt || object.uploaded;
@@ -547,7 +568,155 @@ async function handleStatus(env) {
     pis,
     water,
     timelapse,
+    email,
   });
+}
+
+// ─── The daily email's start at 1 AM ─────────────────────────────────────────
+
+const EMAIL_DISPATCH = 'email/dispatch.json';
+// The repository's email job. The input "nightly" makes its run the nightly
+// send: without it, a run started on request is taken for one started by
+// hand - a preview, which sends nothing.
+const GITHUB_DISPATCH_URL = 'https://api.github.com/repos/egurpinar/NHRC_temp_monitoring/actions/workflows/daily_email.yml/dispatches';
+const GITHUB_DISPATCH_BODY = JSON.stringify({ ref: 'main', inputs: { nightly: 'true' } });
+const GITHUB_TIMEOUT_MS = 20000;
+// From 1 AM, boathouse time, to the last trigger before 5: the hours the job
+// sends in (scripts/send_window.sh, TARGET_HOUR and LATEST_HOUR). A run asked
+// for at 4:45 starts before 5; one asked for later would send nothing.
+const EMAIL_FROM_HOUR = 1;
+const EMAIL_UNTIL_HOUR = 5;
+const BOATHOUSE_TZ = 'America/New_York';
+let boathouseFormat = null;
+
+/** The boathouse's date (YYYY-MM-DD) and hour (0-23) at a moment, daylight saving included. */
+function boathouseClock(ms) {
+  if (!boathouseFormat) {
+    boathouseFormat = new Intl.DateTimeFormat('en-US', { timeZone: BOATHOUSE_TZ, year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+  }
+  const p = {};
+  for (const part of boathouseFormat.formatToParts(new Date(ms))) p[part.type] = part.value;
+  return { day: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) };
+}
+
+/**
+ * The token for GitHub, as set, without spaces or line breaks around it - or
+ * why there is none to use. Only a fine-grained token (github_pat_...): it can
+ * be kept to this repository and to starting its workflows, where a classic
+ * one reaches every repository of its owner and can change their code.
+ */
+function dispatchToken(env) {
+  const token = String(env.GITHUB_DISPATCH_TOKEN || '').trim();
+  if (!token) return { problem: 'GITHUB_DISPATCH_TOKEN is not set on this Worker' };
+  if (!/^github_pat_[!-~]+$/.test(token)) {
+    return { problem: 'GITHUB_DISPATCH_TOKEN is not a fine-grained token (those start github_pat_)' };
+  }
+  return { token };
+}
+
+/**
+ * Asks GitHub to start the email job: the run's id (null if GitHub does not
+ * give it), or an error saying why not - never with the token in it.
+ */
+async function askGitHub(token) {
+  let res;
+  try {
+    res = await fetch(GITHUB_DISPATCH_URL, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        // GitHub refuses a request that does not say what sent it.
+        'User-Agent': 'nhrc-camera-worker',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      body: GITHUB_DISPATCH_BODY,
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
+  } catch (e) {
+    throw new Error(e && e.name === 'TimeoutError' ? 'GitHub did not answer within 20 s' : 'GitHub could not be reached');
+  }
+  let body = null;
+  try { body = JSON.parse(await res.text()); } catch (e) { body = null; }
+  // 200 with the run's id; GitHub's older answer was 204, with nothing.
+  if (res.ok) return body && Number.isSafeInteger(body.workflow_run_id) ? body.workflow_run_id : null;
+  // GitHub's own words ("Bad credentials", "Unexpected inputs provided: ...") say what to fix.
+  const said = body && typeof body.message === 'string'
+    ? body.message.split(token).join('[token]').replace(/[^ -~]/g, ' ').trim().slice(0, 100) : '';
+  throw new Error(`GitHub answered HTTP ${res.status}${said ? `: ${said}` : ''}`);
+}
+
+/**
+ * At each Cron Trigger from 1:00 to 4:45 AM, boathouse time: asks GitHub to
+ * start the night's email job, unless that has been done tonight. What
+ * happened is kept in email/dispatch.json (for /status, and for the next
+ * trigger) and logged. Never throws.
+ */
+async function startDailyEmail(env, when = Date.now()) {
+  try {
+    const { day, hour } = boathouseClock(when);
+    if (hour < EMAIL_FROM_HOUR || hour >= EMAIL_UNTIL_HOUR) return null;
+    let last;
+    try {
+      const o = await env.BUCKET.get(EMAIL_DISPATCH);
+      last = o ? await o.json().catch(() => null) : null;
+    } catch (e) {
+      // Not known whether tonight's start was asked for already: the next
+      // trigger looks again, rather than risk asking twice.
+      console.error(`Daily email: ${EMAIL_DISPATCH} could not be read - the next trigger looks again`);
+      return null;
+    }
+    const tonight = last && typeof last === 'object' && last.night === day ? last : null;
+    if (tonight && tonight.ok === true) return tonight;
+    const record = { night: day, ok: false, at: new Date(when).toISOString(),
+      tries: tonight && Number.isInteger(tonight.tries) ? tonight.tries : 0, runId: null, error: null };
+    const { token, problem } = dispatchToken(env);
+    if (problem) {
+      record.error = problem;     // said in /status; nothing asked of GitHub
+    } else {
+      record.tries += 1;
+      try {
+        record.runId = await askGitHub(token);
+        record.ok = true;
+        console.log(`Daily email: GitHub is starting the night's email job (${day}, try ${record.tries}${record.runId ? `, run ${record.runId}` : ''})`);
+      } catch (e) {
+        record.error = String((e && e.message) || e).slice(0, 160);
+        console.error(`Daily email: the night's email job is not started (${day}, try ${record.tries}): ${record.error} - asking again at the next trigger, until 4:45`);
+      }
+    }
+    try {
+      await env.BUCKET.put(EMAIL_DISPATCH, JSON.stringify(record), { httpMetadata: { contentType: 'application/json' } });
+    } catch (e) {
+      // After a start, the next trigger asks again: a second run, which finds
+      // the email sent and sends nothing (daily_email.js asks Buttondown first).
+      console.error(`Daily email: ${EMAIL_DISPATCH} could not be written`);
+    }
+    return record;
+  } catch (e) {
+    console.error(`Daily email: an unexpected ${(e && e.name) || 'error'}`);
+    return null;
+  }
+}
+
+/** For /status: how the night's start of the email job went - the last night tried. */
+async function emailStatus(env) {
+  try {
+    const o = await env.BUCKET.get(EMAIL_DISPATCH);
+    const r = o ? await o.json().catch(() => null) : null;
+    const known = !!(r && typeof r === 'object');
+    return {
+      night: known && validDay(r.night) ? r.night : null,
+      started: known ? r.ok === true : null,
+      runId: known && Number.isSafeInteger(r.runId) ? r.runId : null,
+      tries: known && Number.isInteger(r.tries) ? r.tries : null,
+      lastTryAt: known && typeof r.at === 'string' ? r.at : null,
+      lastError: known && typeof r.error === 'string' ? r.error.slice(0, 160) : null,
+    };
+  } catch (e) {
+    return 'unavailable';
+  }
 }
 
 // ─── The new boathouse timelapse ─────────────────────────────────────────────

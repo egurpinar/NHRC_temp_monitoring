@@ -156,6 +156,55 @@ Until the trigger runs, or if it ever stops, the website and the email simply
 use `data.json` and `history.json` from the repository, as before: the newest
 reading wins, so they never show less than they used to.
 
+### The daily email's start at 1 AM
+
+The daily email is a GitHub job (`.github/workflows/daily_email.yml`). From
+23 to 27 November 2026 GitHub's scheduler started its first run of the night
+7 to 9.5 hours late - on the 24th after the 5 AM cutoff, so there was no
+email - while runs started on request began within seconds. So at the 1:00 AM
+Cron Trigger (boathouse time, EST or EDT) the Worker asks GitHub to start the
+job as the nightly send (the job's input `nightly`), once a night. If GitHub
+fails, it asks again at each trigger until 4:45: a run asked for later would
+start after the job's 5 AM cutoff. The job's own schedule stays as a backup,
+and the job never sends a second email in a day, whoever starts it.
+
+To turn it on, once the workflow with the `nightly` input is on GitHub
+(pushed) and the new `cloudflare_worker.js` is pasted and deployed:
+
+1. **The token, on GitHub**: your picture → **Settings** → **Developer
+   settings** → **Personal access tokens** → **Fine-grained tokens** →
+   **Generate new token**.
+   - Name: `nhrc-worker-email-start`. Expiration: **Custom**, a date a year
+     ahead - with a reminder in the calendar to make the next one.
+   - Repository access: **Only select repositories** → `NHRC_temp_monitoring`.
+   - Permissions: **Actions**, access **Read and write** - nothing else
+     (GitHub adds Metadata, read-only, itself).
+   - **Generate token**, and copy it: GitHub shows it once.
+2. **On the Worker**: **Settings → Variables and Secrets** → **Add**:
+   type **Secret**, name `GITHUB_DISPATCH_TOKEN`, value the token →
+   **Deploy**. It is not needed anywhere else - not as a GitHub secret.
+3. **The next morning**, `/status` has an `email` part: the night (`night`),
+   whether GitHub took the request (`started`, and the run's `runId`), how
+   many tries (`tries`), when the last was (`lastTryAt`) and, if it failed,
+   why (`lastError`). The repository's Actions page shows the run, started
+   by "workflow_dispatch" a little after 1 AM.
+
+| `lastError` | What it means |
+|---|---|
+| GITHUB_DISPATCH_TOKEN is not set on this Worker | Step 2 above |
+| GITHUB_DISPATCH_TOKEN is not a fine-grained token (those start github_pat_) | A classic token reaches every repository of its owner and can change their code; the Worker refuses one. Make a fine-grained one (step 1) |
+| GitHub answered HTTP 401: Bad credentials | The token has expired or was revoked: make a new one (step 1) and put it on the Worker (step 2) |
+| GitHub answered HTTP 403 | The token may not start workflows: its Actions access must be Read and write |
+| GitHub answered HTTP 404 | The token cannot see this repository (step 1, Repository access), or the workflow file was renamed |
+| GitHub answered HTTP 422: Unexpected inputs provided | The workflow on GitHub has no `nightly` input yet: push it |
+| GitHub answered HTTP 5xx / GitHub did not answer within 20 s / GitHub could not be reached | GitHub or the network; the next try is 15 minutes later |
+
+Each try is also a line in the Worker's log. The token is used only in the
+request to GitHub: it is never logged, stored or shown (see "The token that
+starts the email" under Security analysis). A try needs about 0.02 ms of CPU
+(measured in Node, as above) and writes one small file to R2; outside 1-5 AM
+the trigger does nothing more for the email.
+
 ## 2. Node on the Pi Zero W
 
 Pi Zero W is **ARMv6**, which official Node builds dropped years ago. Use the
@@ -1541,6 +1590,32 @@ Worst case, honestly stated: a leaked upload secret could put frames of its
 choosing into a day's video - as it could already replace the website's
 photo. Keep both secrets out of chat, email and files.
 
+### The token that starts the email
+
+`GITHUB_DISPATCH_TOKEN` lives only on the Worker (reviewed November 2026):
+
+- **Fine-grained, one repository, one permission.** It can start, re-run,
+  cancel or turn off this repository's workflows, and read their logs (which
+  are public anyway). It cannot change the code or the website, push, or read
+  the repository's secrets. The Worker refuses a classic token, which would
+  reach every repository of its owner.
+- **A started workflow runs only the code on `main`.** No workflow writes a
+  "Run workflow" input into its script: the inputs reach scripts as values
+  (`env`), so an input cannot become a command - in the email job, the one
+  that holds Buttondown's key, as in the others (checked by
+  `scripts/test_daily_email.js`). The Worker's own request sends only
+  `nightly`, which the job turns into the nightly send: 1-5 AM only, never
+  forced, nothing during Winter Rowing.
+- **Used once a night, seen by nobody.** It goes in one header, to
+  `api.github.com` alone. It is never logged, kept in R2 or shown in
+  `/status`; GitHub's words, kept for `/status`, are kept without it.
+
+Worst case, honestly stated: with the token, someone could turn the email job
+off, or start a run by hand with "force" ticked - which sends during Winter
+Rowing, and can send a second email that day (a forced send skips the check
+for one already sent). If it leaks, revoke it on the same GitHub page and make
+a new one.
+
 ### Supply chain
 
 `ring-client-api` brings a large dependency tree onto a machine serving your
@@ -1646,7 +1721,8 @@ timetable and the switch to the backup (whole days on a fake clock, including
 both daylight-saving days and day-long outages), camera selection, atomic token
 persistence and file permissions, upload auth and retry behaviour, the Worker
 itself (run in Node against an in-memory R2, its water-sensor readings with a
-stand-in for Govee), and the real service process end
+stand-in for Govee, and its 1 AM start of the daily email with one for
+GitHub), and the real service process end
 to end, with a stand-in Ring library, talking over HTTP to the real Worker
 code. The two-Pi tests cover the check-ins and the standby's decision on a fake
 clock (takeover at 15 minutes, hand-back, Worker outages, a Ring sign-in that

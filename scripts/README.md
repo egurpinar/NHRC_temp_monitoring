@@ -32,7 +32,7 @@ status using the site's own functions and compares against the email output.
 | `fixtures/fog_mornings.json` | Archived forecasts for four real mornings, used by the fog tests |
 | `send_window.sh` | Decides whether a run sends now, waits for 1 AM, or skips |
 | `refresh_checkout.sh` | After the wait, pulls the readings made while the job slept |
-| `../.github/workflows/daily_email.yml` | 1 AM ET schedule |
+| `../.github/workflows/daily_email.yml` | The email job, at 1 AM ET: started by the Cloudflare Worker (the input `nightly`), its schedule a backup |
 | `hazard_map.js` | Copies the Safety Committee's Google map (lanes, hazards, swim areas) into `map/hazard-map.json` for the map with the wind |
 | `test_hazard_map.js` | Its tests (17): the real map's KML, colours, the committee's words as plain text, and never replacing a good copy with an error page |
 | `test_map.js` | The hazard map with the wind (67 tests): the wind in words, headwind/crosswind/tailwind on the lanes, now measured and the 24 hours forecast, the loop through the hours, the state's photos and the stand-in if they fail, the hazards' pictures, the page run with stand-ins for the browser and Leaflet, and the old trial address |
@@ -264,8 +264,8 @@ The rule is `winterRowingConfirmed()` in `index.html`; `pauseFor()` in
   its tests. It prints `send`, `last` or `paused` (and why, on stderr). Only a
   clear `paused` skips the tests, the build, the send and the "no report today"
   notice; anything else, an error included, lets the report go ahead.
-  `--send` applies the pause too; `--send --force` (or the manual run's
-  `force_during_pause`) sends anyway.
+  `--send` applies the pause too; `--send --force` (or `force_during_pause`
+  in a run by hand) sends anyway - never in the nightly send.
 
 Until 25 November 2026 the email ran from March 15 to November 15 (a `SEASON`
 constant), and from November 16, 2026 it sent nothing while Cold Water
@@ -391,10 +391,30 @@ node scripts/test_site_theme.js       # the website's themes: light, dark, 8-bit
 5. **Test before going live**: Actions tab → Daily Conditions Email →
    Run workflow, leaving "dry run" checked. This builds the email and runs the
    tests without sending anything.
-6. When satisfied, uncheck dry run for a real test send, then let the schedule
-   take over.
+6. When satisfied, uncheck dry run for a real test send. From then on the
+   Cloudflare Worker starts the nightly send at 1 AM, with the schedule as its
+   backup: its token, `GITHUB_DISPATCH_TOKEN`, is set up as in
+   `../camera/README.md`, "The daily email's start at 1 AM".
 
 ## Scheduling note
+
+**The Cloudflare Worker starts the job at 1 AM** (since November 2026). From
+23 to 27 November 2026 GitHub started the first scheduled run of each night
+7 to 9.5 hours late - on the 24th after the 5 AM cutoff, so there was no
+email - while runs started on request began within seconds. So the Worker,
+whose Cron Trigger runs on time, asks GitHub at 1:00 AM to start
+`daily_email.yml` with the input `nightly`, and again every 15 minutes until
+4:45 if GitHub fails; its `/status` says how the night's start went. The
+job's first step tells the nightly send - the Worker's run or the schedule's
+- from a run by hand. The nightly send keeps to the 1-5 AM window, always
+sends for real, is never forced, sends nothing during Winter Rowing and sends
+the notice if it fails. A run by hand starts at once, and is a preview unless
+"dry run" is unticked. The schedule stays as a backup; the duplicate guard
+keeps it to one email, whoever starts the job. Tests: section 13d4 of
+`test_daily_email.js` (every kind of start, run through the job's steps) and
+6d-3 of `../camera/test_snapshot_service.js` (the Worker).
+
+What follows is the schedule's own story.
 
 GitHub Actions cron is UTC-only, so the workflow triggers at both 05:00 and
 06:00 UTC (1 AM Eastern in summer and winter respectively) and the job proceeds

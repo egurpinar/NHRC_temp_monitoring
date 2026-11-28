@@ -4317,10 +4317,10 @@ test('the email job asks "is a report due?" before its tests: a clear "paused" s
   const i = (n) => names.indexOf(n);
   assert.ok(i('Get the readings made while this job waited') < i(DUE_STEP) && i(DUE_STEP) < i('Run test suite'), names.join(' | '));
   assert.ok(step(DUE_STEP).includes("id: due if: steps.gate.outputs.proceed == 'true'"), step(DUE_STEP));
-  const skip = "(steps.due.outputs.paused != 'true' || github.event_name == 'workflow_dispatch')";
+  const skip = "(steps.due.outputs.paused != 'true' || steps.mode.outputs.nightly != 'true')";
   for (const n of ['Run test suite', 'Build email (dry run preview)', 'Send via Buttondown']) assert.ok(step(n).includes(skip), `${n}: ${step(n)}`);
-  assert.ok(step('No report today - tell the subscribers instead').includes("steps.due.outputs.paused != 'true' &&"), 'never a notice while paused - nor on a manual run');
-  assert.ok(step('Send via Buttondown').includes('if [ "${{ github.event.inputs.force_during_pause }}" = "true" ]; then node scripts/daily_email.js --send --force'), step('Send via Buttondown'));
+  assert.ok(step('No report today - tell the subscribers instead').includes("steps.due.outputs.paused != 'true' &&"), 'never a notice while paused - nor on a run by hand');
+  assert.ok(step('Send via Buttondown').includes('FORCE: ${{ steps.mode.outputs.force }} run: | if [ "$FORCE" = "true" ]; then node scripts/daily_email.js --send --force'), step('Send via Buttondown'));
   assert.ok(/\n {6}force_during_pause:\n {8}description: 'Send even while Winter Rowing pauses the email'\n/.test(wf));
   assert.ok(!/force_off_season|rowing season|off-season/i.test(wf), 'no word of the old season');
 });
@@ -4345,6 +4345,219 @@ test('the due step itself: "paused" only on a clear "paused" - send, last, nonse
       assert.strictEqual(fsT.readFileSync(output, 'utf8'), `paused=${want}\n`, `${JSON.stringify(out)} exit ${code}`);
     }
   } finally { fsT.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+section('13d4. Who starts the email: the Worker at 1 AM, the schedule as a backup');
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// From 23 to 27 November 2026 GitHub started the first scheduled run of each
+// night 7 to 9.5 hours late, so the Cloudflare Worker starts the job at 1 AM
+// with the input "nightly". Its run must be the nightly send - taken for a run
+// by hand, with "dry run" at its default, it would send nothing.
+
+const MODE_STEP = 'The nightly send, or a run by hand?';
+const NOTICE_STEP = 'No report today - tell the subscribers instead';
+
+/** A step of the email job: its id, `if:` (folded onto one line), env, and script. */
+function stepParts(text) {
+  const one = (re) => { const m = re.exec(text); return m ? m[1] : null; };
+  const folded = one(/\n {8}if: >-\n((?: {10}.*\n)+)/);
+  const env = {};
+  for (const l of (one(/\n {8}env:\n((?: {10}.*\n)+)/) || '').split('\n').filter(Boolean)) {
+    const m = /^ {10}([A-Z_]+): (.*)$/.exec(l);
+    assert.ok(m, `an env line the stand-in does not know: ${l}`);
+    env[m[1]] = m[2];
+  }
+  const run = one(/\n {8}run: \|\n((?:(?: {10}.*)?\n?)+)/);
+  return { id: one(/\n {8}id: (\S+)\n/), if: folded ? folded.replace(/\s+/g, ' ').trim() : one(/\n {8}if: (?!>-)(.+)\n/),
+    env, run: run === null ? null : run.replace(/^ {10}/gm, '') };
+}
+
+/** A `${{ }}` reference as GitHub gives it: the value, or '' where there is none. */
+function ghValue(ref, ctx) {
+  let m;
+  if (ref === 'github.event_name') return ctx.event;
+  if ((m = /^github\.event\.inputs\.(\w+)$/.exec(ref))) return ctx.inputs[m[1]] === undefined ? '' : String(ctx.inputs[m[1]]);
+  if ((m = /^steps\.(\w+)\.outputs\.(\w+)$/.exec(ref))) return (ctx.outputs[m[1]] || {})[m[2]] || '';
+  if ((m = /^steps\.(\w+)\.outcome$/.exec(ref))) return ctx.outcomes[m[1]] || '';
+  if (/^secrets\.\w+$/.test(ref)) return '';
+  throw new Error(`the stand-in does not know ${ref}`);
+}
+
+/**
+ * A step's `if:` as GitHub works it out: strings compared ignoring case,
+ * && || ( ), failure() - and success() where no status function is named,
+ * so a step after a failure is skipped unless its `if:` says failure().
+ */
+function ghIf(expr, ctx) {
+  let e = expr || 'success()';
+  if (!/\b(success|failure|always|cancelled)\(\)/.test(e)) e = `success() && (${e})`;
+  const js = e.replace(/\bfailure\(\)/g, String(ctx.failed)).replace(/\bsuccess\(\)/g, String(!ctx.failed))
+    .replace(/'([^']*)'/g, (_, s) => JSON.stringify(s.toLowerCase()))
+    .replace(/\b(?:github|steps|secrets)(?:\.\w+)+/g, (ref) => JSON.stringify(ghValue(ref, ctx).toLowerCase()))
+    .replace(/==/g, '===').replace(/!=(?!=)/g, '!==');
+  assert.ok(/^[\s()&|!=]*$/.test(js.replace(/"[^"]*"/g, '').replace(/\b(true|false)\b/g, '')), `the stand-in cannot work out: ${expr}`);
+  return Function(`"use strict"; return (${js});`)();
+}
+
+/**
+ * The email job as GitHub runs it, for one start: the event, the inputs (as
+ * "Run workflow" or the Worker gives them), what send_window.sh says, what
+ * --due says, and which of tests, build and send fail. The first step's, the
+ * gate's and the send's scripts run for real - bash, with stand-ins for
+ * send_window.sh and node; the other steps succeed unless told. Gives which
+ * steps ran, the send's arguments and the steps' outputs.
+ */
+function runEmailJob({ event, inputs = {}, window = 'SEND', due = 'send', failing = [] }) {
+  const { spawnSync } = require('child_process');
+  const { steps } = emailJobSteps();
+  const dir = fsT.mkdtempSync(path.join(require('os').tmpdir(), 'nhrc-email-job-'));
+  const ctx = { event, inputs, outputs: {}, outcomes: {}, failed: false };
+  const ran = [];
+  let sent = null;
+  try {
+    fsT.mkdirSync(path.join(dir, 'bin'));
+    fsT.mkdirSync(path.join(dir, 'scripts'));
+    fsT.writeFileSync(path.join(dir, 'scripts', 'send_window.sh'), 'echo "$FAKE_WINDOW"\n');
+    fsT.writeFileSync(path.join(dir, 'bin', 'node'), '#!/bin/sh\necho "$*" > "$NODE_ARGS"\nexit "$FAKE_CODE"\n', { mode: 0o755 });
+    for (const [name, text] of steps) {
+      const s = stepParts(text);
+      const key = s.id || name;
+      if (!ghIf(s.if, ctx)) { ctx.outcomes[key] = 'skipped'; continue; }
+      ran.push(key);
+      let ok = !failing.includes(key);
+      if (['mode', 'gate', 'send'].includes(key)) {
+        assert.ok(s.run && !s.run.includes('${{'), `${name}: a script, with nothing written into it`);
+        const output = path.join(dir, 'output');
+        fsT.writeFileSync(output, '');
+        const env = { PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, GITHUB_OUTPUT: output, FAKE_WINDOW: window,
+          NODE_ARGS: path.join(dir, 'args'), FAKE_CODE: ok ? '0' : '1' };
+        for (const [k, v] of Object.entries(s.env)) env[k] = v.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (_, ref) => ghValue(ref, ctx));
+        const r = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', s.run], { cwd: dir, encoding: 'utf8', env });
+        assert.ok(r.status === 0 || key === 'send', `${name} failed: ${r.stdout}${r.stderr}`);
+        ok = r.status === 0;
+        ctx.outputs[key] = Object.fromEntries(fsT.readFileSync(output, 'utf8').split('\n').filter(Boolean).map((l) => l.split('=')));
+        if (key === 'send') sent = fsT.readFileSync(path.join(dir, 'args'), 'utf8').trim();
+      } else if (key === 'due') {
+        ctx.outputs.due = { paused: due === 'paused' ? 'true' : 'false' };
+      }
+      ctx.outcomes[key] = ok ? 'success' : 'failure';
+      if (!ok) ctx.failed = true;
+    }
+  } finally { fsT.rmSync(dir, { recursive: true, force: true }); }
+  return { ran, sent, outputs: ctx.outputs };
+}
+
+test('the email job\'s first step tells the nightly send from a run by hand - for every kind of start, and never fails', () => {
+  const { spawnSync } = require('child_process');
+  const { steps } = emailJobSteps();
+  assert.strictEqual(steps[0][0], MODE_STEP, 'the first step, before the checkout');
+  const s = stepParts(steps[0][1]);
+  assert.strictEqual(s.id, 'mode');
+  assert.strictEqual(s.if, null, 'it always runs');
+  assert.deepStrictEqual(s.env, { EVENT: '${{ github.event_name }}', NIGHTLY: '${{ github.event.inputs.nightly }}',
+    DRY_RUN: '${{ github.event.inputs.dry_run }}', FORCE: '${{ github.event.inputs.force_during_pause }}' });
+  const dir = fsT.mkdtempSync(path.join(require('os').tmpdir(), 'nhrc-mode-step-'));
+  try {
+    for (const [event, nightly, dryRun, force, want, says] of [
+      ['schedule', '', '', '', 'true true false', /^The nightly send \(started by schedule\)/],
+      ['workflow_dispatch', 'true', 'true', 'false', 'true true false', /^The nightly send \(started by workflow_dispatch\)/],   // the Worker
+      ['workflow_dispatch', 'true', '', '', 'true true false', /^The nightly send/],       // the Worker, should GitHub leave out the rest
+      ['workflow_dispatch', 'true', 'true', 'true', 'true true false', /never forced/],    // "the two above are ignored"
+      ['workflow_dispatch', 'false', 'true', 'false', 'false false false', /^Run by hand: a preview, nothing sent\.$/],   // as "Run workflow" opens
+      ['workflow_dispatch', 'false', 'true', 'true', 'false false false', /a preview/],
+      ['workflow_dispatch', 'false', 'false', 'false', 'false true false', /^Run by hand: sent for real \(forced: false\)\.$/],
+      ['workflow_dispatch', 'false', 'false', 'true', 'false true true', /^Run by hand: sent for real \(forced: true\)\.$/],
+      ['workflow_dispatch', '', '', '', 'false false false', /a preview/],                 // no inputs at all
+      ['workflow_dispatch', 'TRUE', 'false', '', 'false true false', /by hand/],           // only "true" is the nightly send
+      ['workflow_dispatch', '$(echo true)', '', '', 'false false false', /a preview/],
+      ['workflow_dispatch', 'false', 'false"; echo INJECTED; "', '', 'false false false', /a preview/],
+      ['push', '', 'false', 'true', 'false false false', /a preview/],                     // an event the job does not expect
+    ]) {
+      const output = path.join(dir, 'output');
+      fsT.writeFileSync(output, '');
+      const r = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', s.run], { encoding: 'utf8',
+        env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, EVENT: event, NIGHTLY: nightly, DRY_RUN: dryRun, FORCE: force } });
+      const what = `${event} nightly=${nightly} dry_run=${dryRun} force=${force}`;
+      assert.strictEqual(r.status, 0, `${what}: the step failed: ${r.stderr}`);
+      const [n, sd, f] = want.split(' ');
+      assert.strictEqual(fsT.readFileSync(output, 'utf8'), `nightly=${n}\nsend=${sd}\nforce=${f}\n`, what);
+      assert.ok(says.test(r.stdout.trim()) && r.stdout.trim().split('\n').length === 1, `${what}: ${r.stdout}`);
+      assert.ok(!/INJECTED/.test(r.stdout + r.stderr), `${what}: an input ran as a command`);
+    }
+  } finally { fsT.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('SAFETY the email job, run for every kind of start: the Worker\'s run and the schedule\'s are the nightly send, a run by hand stays one', () => {
+  const WORKER = { nightly: 'true', dry_run: 'true', force_during_pause: 'false' };    // the Worker's: the others at their defaults
+  const BY_HAND = { nightly: 'false', dry_run: 'true', force_during_pause: 'false' };  // "Run workflow" as it opens
+  const SENT = ['tests', 'build', 'send'];
+  for (const [what, start, want, args] of [
+    ['the schedule', { event: 'schedule' }, SENT, '--send'],
+    ['the Worker at 1 AM', { event: 'workflow_dispatch', inputs: WORKER }, SENT, '--send'],
+    ['the Worker, should GitHub leave out the other inputs', { event: 'workflow_dispatch', inputs: { nightly: 'true' } }, SENT, '--send'],
+    ['the Worker, "force" ticked: never forced', { event: 'workflow_dispatch', inputs: { ...WORKER, force_during_pause: 'true' } }, SENT, '--send'],
+    ['the Worker, before 1 AM: waits, then sends', { event: 'workflow_dispatch', inputs: WORKER, window: 'WAIT 0' }, SENT, '--send'],
+    ['the Worker, from 5 AM: nothing', { event: 'workflow_dispatch', inputs: WORKER, window: 'SKIP started at 5:00' }, [], null],
+    ['the schedule, from 5 AM: nothing', { event: 'schedule', window: 'SKIP started at 5:00' }, [], null],
+    ['the Worker, during Winter Rowing: nothing, no notice', { event: 'workflow_dispatch', inputs: WORKER, due: 'paused' }, [], null],
+    ['the Worker, "force" ticked, during Winter Rowing: still nothing', { event: 'workflow_dispatch', inputs: { nightly: 'true', force_during_pause: 'true' }, due: 'paused' }, [], null],
+    ['the Worker, the tests failing: the notice', { event: 'workflow_dispatch', inputs: WORKER, failing: ['tests'] }, ['tests', NOTICE_STEP], null],
+    ['the Worker, the build failing: the notice', { event: 'workflow_dispatch', inputs: WORKER, failing: ['build'] }, ['tests', 'build', NOTICE_STEP], null],
+    ['the Worker, the send failing: the notice', { event: 'workflow_dispatch', inputs: WORKER, failing: ['send'] }, [...SENT, NOTICE_STEP], '--send'],
+    ['the schedule, the tests failing: the notice', { event: 'schedule', failing: ['tests'] }, ['tests', NOTICE_STEP], null],
+    ['by hand, as "Run workflow" opens: a preview, at any hour', { event: 'workflow_dispatch', inputs: BY_HAND, window: 'SKIP started at 15:00' }, ['tests', 'build'], null],
+    ['by hand, a preview during Winter Rowing: built all the same', { event: 'workflow_dispatch', inputs: BY_HAND, due: 'paused' }, ['tests', 'build'], null],
+    ['by hand, a preview, the tests failing: no notice', { event: 'workflow_dispatch', inputs: BY_HAND, failing: ['tests'] }, ['tests'], null],
+    ['by hand, "dry run" unticked: sent', { event: 'workflow_dispatch', inputs: { ...BY_HAND, dry_run: 'false' } }, SENT, '--send'],
+    ['by hand, sent, the send failing: the notice', { event: 'workflow_dispatch', inputs: { ...BY_HAND, dry_run: 'false' }, failing: ['send'] }, [...SENT, NOTICE_STEP], '--send'],
+    ['by hand, sent during Winter Rowing, the send failing: no notice while paused', { event: 'workflow_dispatch', inputs: { ...BY_HAND, dry_run: 'false' }, due: 'paused', failing: ['send'] }, SENT, '--send'],
+    ['by hand, forced, during Winter Rowing: sent', { event: 'workflow_dispatch', inputs: { ...BY_HAND, dry_run: 'false', force_during_pause: 'true' }, due: 'paused' }, SENT, '--send --force'],
+    ['by hand, no inputs at all: a preview', { event: 'workflow_dispatch', inputs: {} }, ['tests', 'build'], null],
+    ['an event the job does not expect: a preview', { event: 'push' }, ['tests', 'build'], null],
+  ]) {
+    const r = runEmailJob(start);
+    assert.deepStrictEqual(['tests', 'build', 'send', NOTICE_STEP].filter((k) => r.ran.includes(k)), want, what);
+    assert.strictEqual(r.sent, args ? `scripts/daily_email.js ${args}` : null, `${what}: the send`);
+    assert.ok(r.ran.slice(0, 4).join() === 'mode,Checkout repo,Set up Node,gate', `${what}: ${r.ran.join(' | ')}`);
+  }
+});
+
+test('SECURITY no workflow writes an expression into a script: inputs and outputs reach scripts as values (env), never as code', () => {
+  // The send step once wrote the "force" input into its script, next to Buttondown's key. Since November 2026 a
+  // token on the Cloudflare Worker may start this job: no input of any workflow may become a command.
+  const dir = path.join(__dirname, '..', '.github', 'workflows');
+  const files = fsT.readdirSync(dir).filter((f) => /\.ya?ml$/.test(f));
+  assert.ok(files.includes('daily_email.yml') && files.length >= 5, files.join(' '));
+  for (const f of files) {
+    const lines = fsT.readFileSync(path.join(dir, f), 'utf8').split('\n');
+    let scripts = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^( *)(- )?run:\s*(.*)$/.exec(lines[i]);
+      if (!m) continue;
+      scripts++;
+      let body = m[3];
+      if (/^[|>][-+]?$/.test(body.trim())) {
+        const indent = m[1].length + (m[2] ? 2 : 0);
+        body = '';
+        for (let j = i + 1; j < lines.length && (lines[j].trim() === '' || lines[j].search(/\S/) > indent); j++) body += `${lines[j]}\n`;
+      }
+      assert.ok(!body.includes('${{'), `${f}, line ${i + 1}: an expression inside a script - pass it through env instead`);
+    }
+    assert.ok(scripts > 0, `${f}: no scripts found, so nothing was checked`);
+  }
+});
+
+test('the email job may only read the repository, and the Worker\'s input is one it knows', () => {
+  const { wf } = emailJobSteps();
+  assert.ok(/\npermissions:\n {2}contents: read\n/.test(wf), 'contents: read, for the whole job');
+  assert.ok(!/:\s*write\b/.test(wf), 'nothing it may write');
+  assert.ok(/\n {6}nightly:\n {8}description: '[^'\n]*Worker[^'\n]*'\n {8}type: boolean\n {8}default: false\n/.test(wf));
+  // The Worker names the job and sends this input; GitHub refuses a start with an input the job does not have.
+  const w = fsT.readFileSync(path.join(__dirname, '..', 'camera', 'cloudflare_worker.js'), 'utf8');
+  assert.ok(w.includes("/actions/workflows/daily_email.yml/dispatches'"), 'the Worker starts this workflow');
+  assert.ok(w.includes("JSON.stringify({ ref: 'main', inputs: { nightly: 'true' } })"), 'with only "nightly"');
 });
 
 // ═══════════════════════════════════════════════════════════════════════════

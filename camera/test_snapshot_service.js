@@ -1840,6 +1840,294 @@ test('Worker water: the README says how to turn it on, with the trigger written 
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+section('6d-3. The Worker: the daily email\'s start at 1 AM (Cron Trigger)');
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// GitHub's scheduler started the email job's first run of the night 7 to 9.5
+// hours late from 23 to 27 November 2026, so the Worker asks GitHub to start
+// it at 1 AM. GitHub is a stand-in here (global fetch, as Govee's above);
+// these Workers have no Govee key, so nothing else is asked.
+
+// Not a real token, nor one in GitHub's form (the dashes): no scanner can take it for one.
+const DISPATCH_TOKEN = 'github_pat_test-only-0123456789-not-a-real-token';
+const DISPATCH_URL = 'https://api.github.com/repos/egurpinar/NHRC_temp_monitoring/actions/workflows/daily_email.yml/dispatches';
+const emailEnv = (extra = {}) => Object.assign({ UPLOAD_SECRET: SECRET, BUCKET: memoryR2(), GITHUB_DISPATCH_TOKEN: DISPATCH_TOKEN }, extra);
+const NIGHT = Date.UTC(2026, 11, 10, 6, 0);     // 1:00 AM EST, 10 December 2026
+const iso = (t) => new Date(t).toISOString();
+/** Runs fn(logs) with the Worker's log lines kept in logs, not printed. */
+async function withLogs(fn) {
+  const ol = console.log, oe = console.error;
+  const logs = [];
+  console.log = (...a) => { logs.push(a.join(' ')); };
+  console.error = (...a) => { logs.push(a.join(' ')); };
+  try { return await fn(logs); } finally { console.log = ol; console.error = oe; }
+}
+/** withGovee's stand-in network, answering GitHub, with the log kept: fn(calls, logs). */
+const withGitHub = (answer, fn) => withLogs((logs) => withGovee(answer, (calls) => fn(calls, logs)));
+/** The Cron Triggers from `from` to `to`, every 15 minutes: when GitHub was asked. */
+async function ticks(e, calls, from, to) {
+  const asked = [];
+  for (let t = from; t <= to; t += 15 * 60000) {
+    const n = calls.length;
+    await cron(e, t);
+    for (let i = n; i < calls.length; i++) asked.push(iso(t));
+  }
+  return asked;
+}
+
+test('Worker email: at 1:00 AM boathouse time GitHub is asked to start the email job as the nightly send - once a night, in EST and in EDT', async () => {
+  for (const [night, noon, oneAm] of [
+    ['2026-12-10', Date.UTC(2026, 11, 9, 17, 0), Date.UTC(2026, 11, 10, 6, 0)],    // EST: 1 AM is 06:00 UTC
+    ['2026-07-15', Date.UTC(2026, 6, 14, 16, 0), Date.UTC(2026, 6, 15, 5, 0)],     // EDT: 05:00 UTC
+  ]) {
+    const e = emailEnv();
+    await withGitHub({ workflow_run_id: 4242, run_url: 'https://api.github.com/x', html_url: 'https://github.com/x' }, async (calls, logs) => {
+      assert.deepStrictEqual(await ticks(e, calls, noon, noon + 24 * 3600000 - 15 * 60000), [iso(oneAm)], `${night}: noon to noon`);
+      const c = calls[0];
+      assert.strictEqual(c.url, DISPATCH_URL);
+      assert.strictEqual(c.init.method, 'POST');
+      assert.deepStrictEqual(JSON.parse(c.init.body), { ref: 'main', inputs: { nightly: 'true' } }, 'the nightly send - without it the run would be a preview');
+      assert.strictEqual(c.init.headers.Authorization, `Bearer ${DISPATCH_TOKEN}`);
+      assert.strictEqual(c.init.headers.Accept, 'application/vnd.github+json');
+      assert.ok(/\S/.test(c.init.headers['User-Agent'] || ''), 'GitHub refuses a request without a User-Agent');
+      assert.ok(c.init.signal instanceof AbortSignal, 'with a deadline');
+      assert.deepStrictEqual(stored(e, 'email/dispatch.json'), { night, ok: true, at: iso(oneAm), tries: 1, runId: 4242, error: null });
+      assert.deepStrictEqual(logs, [`Daily email: GitHub is starting the night's email job (${night}, try 1, run 4242)`]);
+    });
+  }
+});
+
+test('Worker email: day after day, both daylight-saving nights included, GitHub is asked once a night - at the first 1:00 AM', async () => {
+  // 1 November 2026 has two 1 AMs (EDT, then EST): the first. 14 March 2027 has no 2 AM.
+  for (const [noon, want] of [
+    [Date.UTC(2026, 9, 30, 16, 0), ['2026-10-31T05:00:00.000Z', '2026-11-01T05:00:00.000Z', '2026-11-02T06:00:00.000Z', '2026-11-03T06:00:00.000Z', '2026-11-04T06:00:00.000Z']],
+    [Date.UTC(2027, 2, 11, 17, 0), ['2027-03-12T06:00:00.000Z', '2027-03-13T06:00:00.000Z', '2027-03-14T06:00:00.000Z', '2027-03-15T05:00:00.000Z', '2027-03-16T05:00:00.000Z']],
+  ]) {
+    const e = emailEnv();
+    await withGitHub({ workflow_run_id: 1 }, async (calls) => {
+      assert.deepStrictEqual(await ticks(e, calls, noon, noon + 5 * 86400000 - 15 * 60000), want);
+    });
+  }
+});
+
+test('Worker email: when GitHub fails, it is asked again at each trigger until 4:45 - never from 5:00 - and each failure is logged with why', async () => {
+  const cases = [
+    [{ status: 500, body: '{"message":"Server Error"}' }, 'GitHub answered HTTP 500: Server Error'],
+    [{ status: 401, body: '{"message":"Bad credentials","documentation_url":"https://docs.github.com/rest"}' }, 'GitHub answered HTTP 401: Bad credentials'],
+    [{ status: 403, body: '{"message":"Resource not accessible by personal access token"}' }, 'GitHub answered HTTP 403: Resource not accessible by personal access token'],
+    [{ status: 404, body: '{"message":"Not Found"}' }, 'GitHub answered HTTP 404: Not Found'],
+    [{ status: 422, body: '{"message":"Unexpected inputs provided: [\\"nightly\\"]"}' }, 'GitHub answered HTTP 422: Unexpected inputs provided: ["nightly"]'],
+    [{ status: 502, body: '<html>Bad gateway</html>' }, 'GitHub answered HTTP 502'],
+    [{ status: 403, body: JSON.stringify({ message: `x\n\u0007${'y'.repeat(300)}` }) }, `GitHub answered HTTP 403: x  ${'y'.repeat(97)}`],
+    [new TypeError('fetch failed'), 'GitHub could not be reached'],
+    [Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }), 'GitHub did not answer within 20 s'],
+  ];
+  const tries = Array.from({ length: 16 }, (_, i) => iso(NIGHT + i * 15 * 60000));      // 1:00, 1:15 ... 4:45
+  for (const [answer, why] of cases) {
+    const e = emailEnv();
+    await withGitHub(answer, async (calls, logs) => {
+      assert.deepStrictEqual(await ticks(e, calls, NIGHT - 3600000, NIGHT + 6 * 3600000), tries, why);
+      assert.deepStrictEqual(stored(e, 'email/dispatch.json'), { night: '2026-12-10', ok: false, at: tries[15], tries: 16, runId: null, error: why });
+      assert.deepStrictEqual(logs, tries.map((t, i) => `Daily email: the night's email job is not started (2026-12-10, try ${i + 1}): ${why} - asking again at the next trigger, until 4:45`));
+    });
+  }
+  // GitHub back at 2:30: asked from 1:00 to 2:30, then not again that night - and the next night afresh.
+  const e = emailEnv();
+  let up = false;
+  await withGitHub(() => (up ? { workflow_run_id: 7 } : { status: 503, body: '' }), async (calls) => {
+    assert.strictEqual((await ticks(e, calls, NIGHT - 3600000, NIGHT + 75 * 60000)).length, 6, 'to 2:15');
+    up = true;
+    assert.deepStrictEqual(await ticks(e, calls, NIGHT + 90 * 60000, NIGHT + 6 * 3600000), [iso(NIGHT + 90 * 60000)]);
+    assert.deepStrictEqual(stored(e, 'email/dispatch.json'), { night: '2026-12-10', ok: true, at: iso(NIGHT + 90 * 60000), tries: 7, runId: 7, error: null });
+    assert.deepStrictEqual(await ticks(e, calls, NIGHT + 86400000, NIGHT + 86400000), [iso(NIGHT + 86400000)]);
+    assert.strictEqual(stored(e, 'email/dispatch.json').tries, 1);
+  });
+});
+
+test('Worker email: without a fine-grained token nothing is asked of GitHub, nothing is logged, and /status says why', async () => {
+  const notSet = 'GITHUB_DISPATCH_TOKEN is not set on this Worker';
+  const notFine = 'GITHUB_DISPATCH_TOKEN is not a fine-grained token (those start github_pat_)';
+  for (const [token, why] of [[undefined, notSet], ['', notSet], [' \n', notSet], ['ghp_classic-not-a-real-token', notFine],
+    ['github_pat_', notFine], ['github_pat_has a space', notFine], [`Bearer ${DISPATCH_TOKEN}`, notFine]]) {
+    const e = emailEnv({ GITHUB_DISPATCH_TOKEN: token });
+    await withGitHub({ workflow_run_id: 1 }, async (calls, logs) => {
+      assert.deepStrictEqual(await ticks(e, calls, NIGHT, NIGHT + 3 * 3600000), [], JSON.stringify(token));
+      assert.deepStrictEqual(logs, []);
+    });
+    assert.deepStrictEqual(stored(e, 'email/dispatch.json'), { night: '2026-12-10', ok: false, at: iso(NIGHT + 3 * 3600000), tries: 0, runId: null, error: why });
+    assert.strictEqual((await status(e)).email.lastError, why);
+  }
+  // A token pasted with its line break works; one set in the night is used at the next trigger.
+  const e = emailEnv({ GITHUB_DISPATCH_TOKEN: '' });
+  await withGitHub({ workflow_run_id: 2 }, async (calls) => {
+    await cron(e, NIGHT);
+    e.GITHUB_DISPATCH_TOKEN = `${DISPATCH_TOKEN}\n`;
+    assert.deepStrictEqual(await ticks(e, calls, NIGHT + 15 * 60000, NIGHT + 3600000), [iso(NIGHT + 15 * 60000)]);
+    assert.strictEqual(calls[0].init.headers.Authorization, `Bearer ${DISPATCH_TOKEN}`);
+    assert.deepStrictEqual([stored(e, 'email/dispatch.json').ok, stored(e, 'email/dispatch.json').tries], [true, 1]);
+  });
+});
+
+test('Worker email: tonight\'s record unreadable - no request at that trigger, the next one asks; unwritable after a start - logged, and asked again', async () => {
+  const e = emailEnv();
+  await withGitHub({ workflow_run_id: 9 }, async (calls, logs) => {
+    e.BUCKET.failNext(1);
+    await cron(e, NIGHT);
+    assert.strictEqual(calls.length, 0, 'not known whether tonight was started: no request');
+    assert.deepStrictEqual(logs, ['Daily email: email/dispatch.json could not be read - the next trigger looks again']);
+    assert.deepStrictEqual(await ticks(e, calls, NIGHT + 15 * 60000, NIGHT + 3600000), [iso(NIGHT + 15 * 60000)]);
+  });
+  // A failed write after a start: the next trigger asks again - a second run, which finds the email sent.
+  const f = emailEnv();
+  const realPut = f.BUCKET.put;
+  await withGitHub({ workflow_run_id: 10 }, async (calls, logs) => {
+    f.BUCKET.put = async (key, ...rest) => { if (key === 'email/dispatch.json') throw new Error('R2: internal error'); return realPut(key, ...rest); };
+    await cron(f, NIGHT);
+    f.BUCKET.put = realPut;
+    assert.deepStrictEqual(logs.slice(-1), ['Daily email: email/dispatch.json could not be written']);
+    assert.deepStrictEqual(await ticks(f, calls, NIGHT + 15 * 60000, NIGHT + 3600000), [iso(NIGHT + 15 * 60000)]);
+    assert.strictEqual(calls.length, 2);
+  });
+  // A damaged record is no record; one from last night is last night's.
+  for (const old of ['{not json', 'null', '[1]', JSON.stringify({ night: '2026-12-09', ok: true, tries: 3 })]) {
+    const g = emailEnv();
+    await g.BUCKET.put('email/dispatch.json', old);
+    await withGitHub({ workflow_run_id: 11 }, async (calls) => {
+      assert.deepStrictEqual(await ticks(g, calls, NIGHT, NIGHT + 3600000), [iso(NIGHT)], old);
+      assert.strictEqual(stored(g, 'email/dispatch.json').tries, 1, old);
+    });
+  }
+});
+
+test('Worker email: the token goes in the Authorization header to GitHub and nowhere else - not in a log, R2, /status or the request\'s address or body', async () => {
+  // GitHub's words, should they ever repeat the token, are kept without it; a network error's words are never kept.
+  const answers = [{ status: 401, body: JSON.stringify({ message: `Bad credentials: ${DISPATCH_TOKEN}` }) },
+    new TypeError(`invalid header ${DISPATCH_TOKEN}`), { workflow_run_id: 3 }];
+  let i = 0;
+  const e = emailEnv();
+  await withGitHub(() => answers[Math.min(i++, answers.length - 1)], async (calls, logs) => {
+    assert.strictEqual((await ticks(e, calls, NIGHT, NIGHT + 3 * 3600000)).length, 3);
+    for (const c of calls) {
+      assert.ok(!c.url.includes('github_pat_') && !c.init.body.includes('github_pat_'));
+      assert.deepStrictEqual(Object.keys(c.init.headers).filter((k) => String(c.init.headers[k]).includes(DISPATCH_TOKEN)), ['Authorization']);
+      assert.strictEqual(new URL(c.url).origin, 'https://api.github.com');
+    }
+    assert.strictEqual(logs.length, 3);
+    assert.ok(logs.every((l) => !l.includes('github_pat_')), logs.join('\n'));
+    assert.ok(logs[0].includes('GitHub answered HTTP 401: Bad credentials: [token]'), logs[0]);
+    assert.ok(logs[1].includes('GitHub could not be reached'), logs[1]);
+  });
+  for (const key of e.BUCKET.keys()) assert.ok(!new TextDecoder().decode(e.BUCKET.stored(key).bytes).includes('github_pat_'), key);
+  const st = await (await (await worker()).fetch(new Request(`${W_BASE}/status`), e)).text();
+  assert.ok(!st.includes('github_pat_'), st);
+});
+
+test('Worker email: /status says how the night\'s start went - and says a storage error as one', async () => {
+  const e = emailEnv();
+  assert.deepStrictEqual((await status(e)).email, { night: null, started: null, runId: null, tries: null, lastTryAt: null, lastError: null });
+  await withGitHub({ status: 500, body: '' }, () => cron(e, NIGHT));
+  assert.deepStrictEqual((await status(e)).email,
+    { night: '2026-12-10', started: false, runId: null, tries: 1, lastTryAt: '2026-12-10T06:00:00.000Z', lastError: 'GitHub answered HTTP 500' });
+  // GitHub's older answer: 204, no run id.
+  await withGitHub({ status: 204, body: null }, () => cron(e, NIGHT + 15 * 60000));
+  assert.deepStrictEqual((await status(e)).email,
+    { night: '2026-12-10', started: true, runId: null, tries: 2, lastTryAt: '2026-12-10T06:15:00.000Z', lastError: null });
+  // Kept all day, for the morning's look.
+  await withGitHub({ workflow_run_id: 1 }, () => ticks(e, [], NIGHT + 30 * 60000, NIGHT + 10 * 3600000));
+  assert.strictEqual((await status(e)).email.lastTryAt, '2026-12-10T06:15:00.000Z');
+  // Whatever the record holds, /status says only these, well formed.
+  await e.BUCKET.put('email/dispatch.json', JSON.stringify({ night: '<b>', ok: 'yes', runId: 1.5, tries: '3', at: 5, error: 'e'.repeat(500), extra: 'x' }));
+  assert.deepStrictEqual((await status(e)).email, { night: null, started: false, runId: null, tries: null, lastTryAt: null, lastError: 'e'.repeat(160) });
+  const realGet = e.BUCKET.get;
+  e.BUCKET.get = async (key, ...rest) => { if (key === 'email/dispatch.json') throw new Error('R2: internal error'); return realGet(key, ...rest); };
+  const st = await status(e);
+  assert.strictEqual(st.email, 'unavailable');
+  assert.ok(st.water && st.pis && st.timelapse, 'the rest of /status still answers');
+});
+
+test('Worker email: at 1 AM the water reading and the email\'s start run side by side, in one waitUntil - neither waits for or stops the other', async () => {
+  const route = (gh, govee) => (url) => (String(url).startsWith('https://api.github.com/') ? gh : govee);
+  for (const [gh, govee, ok] of [[{ workflow_run_id: 5 }, goveeAnswer(44.5), [true, true]],
+    [new TypeError('fetch failed'), goveeAnswer(44.5), [true, false]], [{ workflow_run_id: 5 }, new TypeError('fetch failed'), [false, true]]]) {
+    const e = waterEnv({ GITHUB_DISPATCH_TOKEN: DISPATCH_TOKEN });
+    await withGitHub(route(gh, govee), async (calls) => {
+      const waits = [];
+      await (await worker()).scheduled({ scheduledTime: NIGHT, cron: '0,15,30,45 * * * *' }, e, { waitUntil: (p) => waits.push(p) });
+      assert.strictEqual(waits.length, 1);
+      await waits[0];
+      assert.deepStrictEqual(calls.map((c) => new URL(c.url).host).sort(), ['api.github.com', 'openapi.api.govee.com']);
+    });
+    assert.deepStrictEqual([stored(e, 'water/poll.json').ok, stored(e, 'email/dispatch.json').ok], ok);
+  }
+  // GitHub slow to answer: the reading is kept meanwhile.
+  const e = waterEnv({ GITHUB_DISPATCH_TOKEN: DISPATCH_TOKEN });
+  const real = globalThis.fetch;
+  let answer;
+  const held = new Promise((r) => { answer = r; });
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith('https://api.github.com/')) { await held; return new Response(null, { status: 204 }); }
+    return new Response(JSON.stringify(goveeAnswer(45)), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    await withLogs(async () => {
+      const waits = [];
+      await (await worker()).scheduled({ scheduledTime: NIGHT, cron: '0,15,30,45 * * * *' }, e, { waitUntil: (p) => waits.push(p) });
+      for (let n = 0; n < 200 && !stored(e, 'water/recent.json'); n++) await new Promise((r) => setTimeout(r, 5));
+      assert.strictEqual(stored(e, 'water/recent.json')[0].tempF, 45, 'kept while GitHub has not answered');
+      assert.strictEqual(stored(e, 'email/dispatch.json'), null);
+      answer();
+      await waits[0];
+    });
+  } finally { globalThis.fetch = real; }
+  assert.strictEqual(stored(e, 'email/dispatch.json').ok, true);
+});
+
+test('Worker email: outside 1:00-4:59 AM nothing is asked of GitHub, nor read from storage', async () => {
+  const e = emailEnv();
+  let reads = 0;
+  const realGet = e.BUCKET.get;
+  e.BUCKET.get = async (key, ...rest) => { if (key === 'email/dispatch.json') reads++; return realGet(key, ...rest); };
+  await withGitHub({ workflow_run_id: 1 }, async (calls) => {
+    assert.deepStrictEqual(await ticks(e, calls, Date.UTC(2026, 11, 9, 17, 0), NIGHT - 15 * 60000), [], 'noon to 12:45 AM');
+    assert.deepStrictEqual(await ticks(e, calls, NIGHT + 4 * 3600000, NIGHT + 11 * 3600000), [], '5:00 AM to noon');
+  });
+  assert.strictEqual(reads, 0);
+  assert.strictEqual(stored(e, 'email/dispatch.json'), null);
+});
+
+test('Worker email: its hours, the workflow and the input it starts match send_window.sh and daily_email.yml', () => {
+  const w = fs.readFileSync(path.join(__dirname, 'cloudflare_worker.js'), 'utf8');
+  const sw = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'send_window.sh'), 'utf8');
+  const wf = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'daily_email.yml'), 'utf8');
+  const num = (re, s) => Number((re.exec(s) || [])[1]);
+  assert.strictEqual(num(/\nconst EMAIL_FROM_HOUR = (\d+);/, w), num(/\nTARGET_HOUR="\$\{TARGET_HOUR:-(\d+)\}"/, sw), 'from the hour the job sends');
+  assert.strictEqual(num(/\nconst EMAIL_UNTIL_HOUR = (\d+);/, w), num(/\nLATEST_HOUR="\$\{LATEST_HOUR:-(\d+)\}"/, sw), 'until the hour it stops');
+  assert.ok(w.includes(`const GITHUB_DISPATCH_URL = '${DISPATCH_URL}';`));
+  assert.ok(fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8').includes('href="https://github.com/egurpinar/NHRC_temp_monitoring"'),
+    'the repository the website links to');
+  assert.ok(/\n {2}workflow_dispatch:\n {4}inputs:\n/.test(wf));
+  assert.ok(/\n {6}nightly:\n {8}description: '[^'\n]+'\n {8}type: boolean\n {8}default: false\n/.test(wf), 'the input "nightly", off unless set');
+  assert.ok(wf.includes('NIGHTLY: ${{ github.event.inputs.nightly }}'), 'and the job reads it');
+});
+
+test('Worker email: the README says how to turn it on and what each error in /status means', () => {
+  const md = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8');
+  const sec = md.slice(md.indexOf('### The daily email\'s start at 1 AM'), md.indexOf('## 2. Node on the Pi Zero W'));
+  assert.ok(sec.length > 500, 'a section of its own');
+  for (const words of ['GITHUB_DISPATCH_TOKEN', 'Fine-grained', 'Only select repositories', 'NHRC_temp_monitoring', '**Actions**',
+    '**Read and write**', 'type **Secret**', '/status']) {
+    assert.ok(sec.includes(words), words);
+  }
+  for (const error of ['GITHUB_DISPATCH_TOKEN is not set on this Worker', 'GITHUB_DISPATCH_TOKEN is not a fine-grained token',
+    'GitHub answered HTTP 401', 'GitHub answered HTTP 403', 'GitHub answered HTTP 404', 'GitHub answered HTTP 422',
+    'GitHub did not answer within 20 s', 'GitHub could not be reached']) {
+    assert.ok(sec.split('\n').some((l) => l.startsWith('| ') && l.split(' | ')[0].includes(error)), `the table says what "${error}" means`);
+  }
+  const w = fs.readFileSync(path.join(__dirname, 'cloudflare_worker.js'), 'utf8');
+  assert.ok(w.slice(0, w.indexOf('const OBJECT_KEY')).includes('GITHUB_DISPATCH_TOKEN (secret)'), 'the Worker\'s header says which setting');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 section('6e. Two Pis: check-ins, the standby\'s decision, whole days on a fake clock');
 // ═══════════════════════════════════════════════════════════════════════════
 //
@@ -5973,6 +6261,16 @@ test('the Worker compares the secret in constant time', () => {
   const w = fs.readFileSync(path.join(__dirname, 'cloudflare_worker.js'), 'utf8');
   assert.ok(/timingSafeEqual/.test(w), 'no constant-time comparison');
   assert.ok(!/auth === expected|expected === auth/.test(w), 'naive string comparison found');
+});
+
+test('the Worker\'s GitHub token: read in one place, sent in one header to api.github.com alone, in no log line', () => {
+  const w = fs.readFileSync(path.join(__dirname, 'cloudflare_worker.js'), 'utf8');
+  assert.strictEqual((w.match(/GITHUB_DISPATCH_TOKEN \|\|/g) || []).length, 1, 'read in dispatchToken() alone');
+  assert.strictEqual((w.match(/\$\{token\}/g) || []).length, 1, 'used once: the Authorization header');
+  assert.ok(w.includes('Authorization: `Bearer ${token}`'));
+  assert.ok(/\nconst GITHUB_DISPATCH_URL = 'https:\/\/api\.github\.com\/repos\//.test(w), 'to GitHub\'s API, over HTTPS');
+  assert.ok(!/console\.(log|error|warn|info|debug)\([^;]*\btoken\b/i.test(w), 'no log line names the token');
+  assert.ok(/\^github_pat_/.test(w), 'a fine-grained token only');
 });
 
 test('the Worker refuses to serve a stale frame', () => {

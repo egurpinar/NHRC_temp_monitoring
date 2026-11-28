@@ -5,6 +5,26 @@ name: Daily Conditions Email
 # during Winter Rowing (Safety Committee, 25 Nov 2026; until then, March 15 to
 # November 15). The night after Winter Rowing starts, a last one says so.
 #
+# WHO STARTS IT: THE WORKER AT 1 AM, THE SCHEDULE AS A BACKUP
+# -----------------------------------------------------------
+# From 23 to 27 November 2026 GitHub started the first scheduled run of each
+# night 7 to 9.5 hours late (3:25, 5:33, 4:22, 4:00 and 4:16 AM Eastern - on
+# the 24th past the 5 AM cutoff, so no email), while runs started on request
+# began within seconds. So the Cloudflare Worker, whose Cron Trigger runs on
+# time, asks GitHub at 1:00 AM to start this job with the input "nightly", and
+# asks again every 15 minutes until 4:45 if GitHub fails (camera/
+# cloudflare_worker.js, "The daily email's start"). The schedule below stays,
+# as a backup.
+#
+# The first step tells the two kinds of run apart:
+#   the nightly send (the schedule, or the Worker) - kept to 1-5 AM by
+#       send_window.sh, always a real send, never forced, nothing during
+#       Winter Rowing, the notice if it fails;
+#   a run by hand - starts at once, a preview unless "dry run" is unticked,
+#       and may be forced.
+# The Worker leaves "dry run" at its default, ticked: taken for a run by
+# hand, its run would send nothing.
+#
 # WHY THE JOB WAITS INSTEAD OF CHECKING THE CLOCK AND GIVING UP
 # -------------------------------------------------------------
 # GitHub Actions cron is best effort, and the delays here are severe: a 05:00
@@ -24,9 +44,10 @@ name: Daily Conditions Email
 #
 # A punctual start waits; a four-hour delay lands on time. Both send at 1 AM.
 #
-# The four triggers are independent chances for GitHub to start us at all. The
-# first two land in the evening and wait; the last two are safety nets that send
-# immediately if they happen to be punctual. Duplicates are prevented by
+# The four triggers are independent chances for GitHub to start us at all, if
+# the Worker's start fails. The first two land in the evening and wait; the last
+# two are safety nets that send immediately if they happen to be punctual.
+# Whoever starts it, duplicates are prevented by
 # scripts/daily_email.js, which asks Buttondown what has already gone out today
 # before sending (a slug alone does NOT prevent duplicates -- that assumption
 # once sent everyone two copies).
@@ -54,6 +75,15 @@ on:
         description: 'Send even while Winter Rowing pauses the email'
         type: boolean
         default: false
+      nightly:
+        description: 'The nightly send, as the schedule runs it: 1 to 5 AM only, for real, never forced (the two above are ignored). The Worker ticks this at 1 AM.'
+        type: boolean
+        default: false
+
+# The job only reads the repository (refresh_checkout.sh fetches, never
+# pushes). Buttondown's key is the only secret it holds.
+permissions:
+  contents: read
 
 # Queue rather than cancel. A run that is sleeping until 1 AM must not be killed
 # mid-send by a later trigger; the queued run simply starts afterwards, finds
@@ -69,6 +99,31 @@ jobs:
     # inside GitHub's 6-hour ceiling.
     timeout-minutes: 330
     steps:
+      - name: The nightly send, or a run by hand?
+        id: mode
+        # nightly=true: started by the schedule, or by the Worker at 1 AM (the
+        # input "nightly") - a real send, never forced, whatever the other
+        # inputs say. Otherwise a run by hand: send=true only when "dry run"
+        # is unticked. Anything else - an event this job does not expect - is
+        # a preview. The inputs reach the script through env, never written
+        # into it: a value written into a script would run as part of it.
+        env:
+          EVENT: ${{ github.event_name }}
+          NIGHTLY: ${{ github.event.inputs.nightly }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          FORCE: ${{ github.event.inputs.force_during_pause }}
+        run: |
+          if [ "$EVENT" = "schedule" ] || { [ "$EVENT" = "workflow_dispatch" ] && [ "$NIGHTLY" = "true" ]; }; then
+            echo "The nightly send (started by $EVENT): for real, from 1 AM, never forced."
+            { echo "nightly=true"; echo "send=true"; echo "force=false"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SEND=false; FORCED=false
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY_RUN" = "false" ]; then SEND=true; fi
+          if [ "$SEND" = "true" ] && [ "$FORCE" = "true" ]; then FORCED=true; fi
+          if [ "$SEND" = "true" ]; then echo "Run by hand: sent for real (forced: $FORCED)."; else echo "Run by hand: a preview, nothing sent."; fi
+          { echo "nightly=false"; echo "send=$SEND"; echo "force=$FORCED"; } >> "$GITHUB_OUTPUT"
+
       - name: Checkout repo
         uses: actions/checkout@v5
 
@@ -81,9 +136,11 @@ jobs:
 
       - name: Wait for the send window
         id: gate
+        env:
+          NIGHTLY: ${{ steps.mode.outputs.nightly }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "Manual run - proceeding immediately."
+          if [ "$NIGHTLY" != "true" ]; then
+            echo "Run by hand - proceeding immediately."
             echo "proceed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -123,7 +180,7 @@ jobs:
         # No daily email while Winter Rowing is confirmed: three mornings in a
         # row below 40°F, or set by the Safety Committee (daily_email.js --due,
         # from index.html's rules). On a clear "paused" the tests, the build,
-        # the send and the notice are skipped - on a manual run only the
+        # the send and the notice are skipped - on a run by hand only the
         # notice. Anything else, an error included, lets the report go ahead:
         # a report too many is better than none.
         run: |
@@ -133,7 +190,7 @@ jobs:
 
       - name: Run test suite
         id: tests
-        if: steps.gate.outputs.proceed == 'true' && (steps.due.outputs.paused != 'true' || github.event_name == 'workflow_dispatch')
+        if: steps.gate.outputs.proceed == 'true' && (steps.due.outputs.paused != 'true' || steps.mode.outputs.nightly != 'true')
         # The rules logic is safety-critical. If the tests fail, do not send
         # the report (the last step tells the subscribers there is none).
         run: |
@@ -143,7 +200,7 @@ jobs:
 
       - name: Build email (dry run preview)
         id: build
-        if: steps.gate.outputs.proceed == 'true' && (steps.due.outputs.paused != 'true' || github.event_name == 'workflow_dispatch')
+        if: steps.gate.outputs.proceed == 'true' && (steps.due.outputs.paused != 'true' || steps.mode.outputs.nightly != 'true')
         run: |
           node scripts/daily_email.js --json > /tmp/digest.json
           echo "Computed digest:"
@@ -154,12 +211,13 @@ jobs:
         # The script applies the Winter Rowing pause itself too, and exits
         # quietly (success, nothing sent) while it lasts - unless forced.
         if: >-
-          steps.gate.outputs.proceed == 'true' && github.event.inputs.dry_run != 'true' &&
-          (steps.due.outputs.paused != 'true' || github.event_name == 'workflow_dispatch')
+          steps.gate.outputs.proceed == 'true' && steps.mode.outputs.send == 'true' &&
+          (steps.due.outputs.paused != 'true' || steps.mode.outputs.nightly != 'true')
         env:
           BUTTONDOWN_API_KEY: ${{ secrets.BUTTONDOWN_API_KEY }}
+          FORCE: ${{ steps.mode.outputs.force }}
         run: |
-          if [ "${{ github.event.inputs.force_during_pause }}" = "true" ]; then
+          if [ "$FORCE" = "true" ]; then
             node scripts/daily_email.js --send --force
           else
             node scripts/daily_email.js --send
@@ -174,7 +232,7 @@ jobs:
         # is out (so never twice, and no report after it), never while Winter
         # Rowing pauses the email, never on a dry run.
         if: >-
-          failure() && steps.gate.outputs.proceed == 'true' && github.event.inputs.dry_run != 'true' &&
+          failure() && steps.gate.outputs.proceed == 'true' && steps.mode.outputs.send == 'true' &&
           steps.due.outputs.paused != 'true' &&
           (steps.tests.outcome == 'failure' || steps.build.outcome == 'failure' || steps.send.outcome == 'failure')
         env:
