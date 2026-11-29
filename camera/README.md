@@ -201,9 +201,15 @@ To turn it on, once the workflow with the `nightly` input is on GitHub
 
 Each try is also a line in the Worker's log. The token is used only in the
 request to GitHub: it is never logged, stored or shown (see "The token that
-starts the email" under Security analysis). A try needs about 0.02 ms of CPU
-(measured in Node, as above) and writes one small file to R2; outside 1-5 AM
-the trigger does nothing more for the email.
+starts the email" under Security analysis). A try adds about 0.5 ms of CPU to
+a trigger, even when the Worker starts cold (measured in Node, as above), and
+writes one small file to R2; outside 1-5 AM the trigger does nothing more for
+the email. Boathouse time comes from the US daylight-saving rule, worked out
+in the Worker (`boathouseClock()`), not from JavaScript's time-zone formatter:
+that one's first use took 12-19 ms of CPU, over the free plan's 10 ms a
+trigger. If the US changes its daylight-saving rule, `boathouseClock()` must
+change with it; a test compares it with the time-zone database at every
+trigger from 2026 to 2036.
 
 ## 2. Node on the Pi Zero W
 

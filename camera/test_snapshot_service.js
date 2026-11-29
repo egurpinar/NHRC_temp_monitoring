@@ -1319,12 +1319,12 @@ async function worker() {
   workerModule = await workerFrom(fs.readFileSync(path.join(__dirname, 'cloudflare_worker.js'), 'utf8'));
   return workerModule;
 }
-/** A Worker's fetch handler from its source text. */
-async function workerFrom(src) {
+/** A Worker's fetch handler from its source text - or another of its exports, by name. */
+async function workerFrom(src, name = 'default') {
   const tmp = path.join(os.tmpdir(), `nhrc-worker-${process.pid}-${Math.random().toString(36).slice(2)}.mjs`);
   fs.writeFileSync(tmp, src);
   try {
-    return (await import(require('url').pathToFileURL(tmp).href)).default;
+    return (await import(require('url').pathToFileURL(tmp).href))[name];
   } finally {
     fs.unlinkSync(tmp);
   }
@@ -1908,6 +1908,41 @@ test('Worker email: day after day, both daylight-saving nights included, GitHub 
       assert.deepStrictEqual(await ticks(e, calls, noon, noon + 5 * 86400000 - 15 * 60000), want);
     });
   }
+});
+
+test('Worker email: its boathouse clock keeps the daylight-saving rule, and agrees with the time-zone database at every trigger from 2026 to 2036', async () => {
+  const src = fs.readFileSync(path.join(__dirname, 'cloudflare_worker.js'), 'utf8');
+  const clock = await workerFrom(`${src}\nexport { boathouseClock };\n`, 'boathouseClock');
+  // The rule's own dates: 2 AM on the second Sunday of March and on the first Sunday of November.
+  for (const [at, day, hour] of [
+    ['2026-03-08T06:45:00Z', '2026-03-08', 1], ['2026-03-08T07:00:00Z', '2026-03-08', 3],     // 1:45 EST, then 3:00 EDT
+    ['2026-11-01T05:45:00Z', '2026-11-01', 1], ['2026-11-01T06:00:00Z', '2026-11-01', 1],     // 1:45 EDT, then 1:00 EST
+    ['2026-11-01T07:00:00Z', '2026-11-01', 2],
+    ['2027-01-01T04:45:00Z', '2026-12-31', 23], ['2027-01-01T05:00:00Z', '2027-01-01', 0],    // New Year
+    ['2027-03-14T07:00:00Z', '2027-03-14', 3], ['2027-11-07T06:00:00Z', '2027-11-07', 1],
+  ]) {
+    assert.deepStrictEqual(clock(Date.parse(at)), { day, hour }, `${at}: ${day}, hour ${hour}`);
+  }
+  const db = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+  const differ = [];
+  let n = 0;
+  for (let t = Date.UTC(2026, 0, 1); t < Date.UTC(2037, 0, 1); t += 15 * 60000, n++) {
+    const p = {};
+    for (const x of db.formatToParts(t)) p[x.type] = x.value;
+    const got = clock(t);
+    if (got.day !== `${p.year}-${p.month}-${p.day}` || got.hour !== Number(p.hour)) {
+      differ.push(`${iso(t)} gives ${got.day} hour ${got.hour}, the database ${p.year}-${p.month}-${p.day} hour ${Number(p.hour)}`);
+    }
+  }
+  assert.strictEqual(n, 385728, 'every 15 minutes for 11 years');
+  assert.strictEqual(differ.length, 0, `${differ.length} of ${n} triggers differ from the database: ${differ.slice(0, 3).join('; ')}`);
+});
+
+test('Worker email: the Worker uses no time-zone formatter - its first use took 12-19 ms of CPU, over the free plan\'s 10 ms a trigger', () => {
+  const w = fs.readFileSync(path.join(__dirname, 'cloudflare_worker.js'), 'utf8');
+  assert.ok(!/\bIntl\s*\.|\.toLocale\w*\(/.test(w),
+    'Intl or toLocale...() in the Worker: on a cold start it alone can use the 10 ms of CPU a Cron Trigger has - use boathouseClock()');
 });
 
 test('Worker email: when GitHub fails, it is asked again at each trigger until 4:45 - never from 5:00 - and each failure is logged with why', async () => {

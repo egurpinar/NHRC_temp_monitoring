@@ -586,18 +586,26 @@ const GITHUB_TIMEOUT_MS = 20000;
 // for at 4:45 starts before 5; one asked for later would send nothing.
 const EMAIL_FROM_HOUR = 1;
 const EMAIL_UNTIL_HOUR = 5;
-const BOATHOUSE_TZ = 'America/New_York';
-let boathouseFormat = null;
 
-/** The boathouse's date (YYYY-MM-DD) and hour (0-23) at a moment, daylight saving included. */
+/**
+ * The boathouse's date (YYYY-MM-DD) and hour (0-23) at a moment, from the US
+ * daylight-saving rule: EDT (UTC-4) from 2 AM on the second Sunday of March
+ * to 2 AM on the first Sunday of November, EST (UTC-5) the rest of the year.
+ * Not from JavaScript's time-zone formatter: on 29 Nov 2026 its first use for
+ * America/New_York took 12-19 ms of CPU in Node (the same engine), over the
+ * free plan's 10 ms a Cron Trigger, at every trigger that finds the Worker
+ * cold. If the US changes the rule, change this: a test compares it with the
+ * time-zone database at every trigger from 2026 to 2036.
+ */
 function boathouseClock(ms) {
-  if (!boathouseFormat) {
-    boathouseFormat = new Intl.DateTimeFormat('en-US', { timeZone: BOATHOUSE_TZ, year: 'numeric', month: '2-digit',
-      day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
-  }
-  const p = {};
-  for (const part of boathouseFormat.formatToParts(new Date(ms))) p[part.type] = part.value;
-  return { day: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) };
+  // The UTC year: where it is not the boathouse's, around New Year, both are in winter.
+  const year = new Date(ms).getUTCFullYear();
+  // The date of that month's nth Sunday (months 0-11).
+  const sunday = (month, n) => 1 + (7 - new Date(Date.UTC(year, month, 1)).getUTCDay()) % 7 + 7 * (n - 1);
+  // 2 AM EST is 07:00 UTC; 2 AM EDT is 06:00 UTC.
+  const summer = ms >= Date.UTC(year, 2, sunday(2, 2), 7) && ms < Date.UTC(year, 10, sunday(10, 1), 6);
+  const local = new Date(ms - (summer ? 4 : 5) * 3600000);
+  return { day: local.toISOString().slice(0, 10), hour: local.getUTCHours() };
 }
 
 /**
