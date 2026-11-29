@@ -7,11 +7,11 @@
         "sku": "H5109",
         "deviceName": "NHRC Water Sensor",
         "deviceExt": {
-          "lastDeviceData": "{\"online\":true,\"tem\":925,\"hum\":0,\"lastTime\":1795938319000,\"avgDayTem\":925,\"avgDayHum\":0}"
+          "lastDeviceData": "{\"online\":true,\"tem\":1007,\"hum\":0,\"lastTime\":1795969819000,\"avgDayTem\":1007,\"avgDayHum\":0}"
         }
       }
     ]
   },
-  "fetchedAt": "2026-11-29T07:45:19Z",
+  "fetchedAt": "2026-11-29T16:30:19Z",
   "source": "worker"
 }
