@@ -5218,6 +5218,17 @@ function macRig() {
   const dest = path.join(home, 'iCloud', 'NHRC Timelapse');
   const support = path.join(home, 'Library', 'Application Support', 'NHRC Timelapse');
   const logFile = path.join(home, 'Library', 'Logs', 'nhrc-timelapse.log');
+  // What only a Mac has, never the real thing: uname says Linux, so an install refuses here as on
+  // GitHub's runner, and launchctl, open and osacompile refuse. Run on a Mac without them, the
+  // refusal test went through with the real install: launchctl put its copy, from a temporary
+  // folder, in place of that Mac's own 21:30 copy (found 29 Nov 2026). A test that installs
+  // puts its own stand-ins before these on PATH.
+  const notMac = fs.mkdtempSync(path.join(os.tmpdir(), 'nhrc-tl-notmac-'));
+  fs.writeFileSync(path.join(notMac, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+  for (const tool of ['launchctl', 'open', 'osacompile']) {
+    fs.writeFileSync(path.join(notMac, tool), `#!/bin/sh\necho "${tool}: a stand-in - a test may not run the real one" >&2\nexit 97\n`, { mode: 0o755 });
+  }
+  const safePath = `${notMac}:${process.env.PATH}`;
   // A standby Pi's folder: empty until a test has it film.
   const standby = { dir: tlDir() };
   standby.day = (d, ...times) => {
@@ -5225,14 +5236,14 @@ function macRig() {
     for (const hm of times) fs.writeFileSync(path.join(standby.dir, d, `${d}_${hm}.jpg`), fakeJpeg(1280, 720));
   };
   const exec = (args, env = {}) => run2('bash', [ICLOUD_SH, ...args], { encoding: 'utf8', env: Object.assign({
-    PATH: process.env.PATH, HOME: home, NHRC_TIMELAPSE_SSH: fakeSsh, NHRC_TIMELAPSE_DEST: dest,
+    PATH: safePath, HOME: home, NHRC_TIMELAPSE_SSH: fakeSsh, NHRC_TIMELAPSE_DEST: dest,
     FAKE_PI_DIR: pi.dir, FAKE_PI_DIR_STANDBY: standby.dir, FAKE_EXPORT: EXPORT_SH, FAKE_SH: POSIX_SH }, CLOCK_ENV, env) });
   const copy = (today, hour, env = {}, pis = ['emre@pihole2']) => exec(['run', ...pis],
     Object.assign({ NHRC_TIMELAPSE_TODAY: today, NHRC_TIMELAPSE_HOUR: hour }, env));
   const lastLog = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').pop();
   const state = () => fs.readFileSync(path.join(support, 'days-copied'), 'utf8');
   const logLines = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => l.slice(20));
-  return { pi, standby, home, dest, support, exec, copy, lastLog, logLines, state };
+  return { pi, standby, home, dest, support, safePath, exec, copy, lastLog, logLines, state };
 }
 
 test('the Pi\'s export: lists the days and sends one whole - and nothing else, whatever it is asked', () => {
@@ -5329,7 +5340,7 @@ test('the Mac\'s copy when things go wrong: Pi unreachable, a transfer cut short
   assert.ok(/ could not write to iCloud Drive \(.*(Permission denied|not permitted).*\) - allow "NHRC Timelapse" in System Settings > Privacy & Security > Files & Folders$/.test(m.lastLog()), m.lastLog());
   // iCloud Drive off: the folder would never be uploaded - said, nothing copied.
   m = macRig();
-  run2('bash', [ICLOUD_SH, 'run', 'emre@pihole2'], { encoding: 'utf8', env: Object.assign({ PATH: process.env.PATH, HOME: m.home,
+  run2('bash', [ICLOUD_SH, 'run', 'emre@pihole2'], { encoding: 'utf8', env: Object.assign({ PATH: m.safePath, HOME: m.home,
     NHRC_TIMELAPSE_SSH: '/bin/false', NHRC_TIMELAPSE_TODAY: '2026-10-14', NHRC_TIMELAPSE_HOUR: '21' }, CLOCK_ENV) });
   assert.ok(/ iCloud Drive cannot be found: is it on \(System Settings > Apple Account > iCloud\), and may "NHRC Timelapse" use it/.test(m.lastLog()), m.lastLog());
 });
@@ -5457,7 +5468,7 @@ if (fs.existsSync('/usr/sbin/sshd') && fs.existsSync('/usr/bin/ssh-keygen')) {
       const wrapper = path.join(t, 'ssh');
       fs.writeFileSync(wrapper, `#!/bin/bash\nexec ssh -F ${t}/ssh_config "$@"\n`, { mode: 0o755 });
       await new Promise(r => setTimeout(r, 700));
-      const r = run2('bash', [ICLOUD_SH, 'run', `${user}@pi`], { encoding: 'utf8', env: Object.assign({ PATH: process.env.PATH, HOME: m.home,
+      const r = run2('bash', [ICLOUD_SH, 'run', `${user}@pi`], { encoding: 'utf8', env: Object.assign({ PATH: m.safePath, HOME: m.home,
         NHRC_TIMELAPSE_SSH: wrapper, NHRC_TIMELAPSE_DEST: m.dest, NHRC_TIMELAPSE_TODAY: '2026-10-14', NHRC_TIMELAPSE_HOUR: '21' }, CLOCK_ENV) });
       assert.strictEqual(r.status, 0, r.stderr);
       assert.strictEqual(m.lastLog().slice(20), `copied 3 days, 9 frames, from ${user}@pi to iCloud Drive/NHRC Timelapse`);
@@ -5506,7 +5517,7 @@ if (fs.existsSync('/usr/sbin/sshd') && fs.existsSync('/usr/bin/ssh-keygen')) {
       const wrapper = path.join(t, 'ssh');
       fs.writeFileSync(wrapper, `#!/bin/bash\nexec ssh -F ${t}/ssh_config "$@"\n`, { mode: 0o755 });
       await new Promise(r => setTimeout(r, 700));
-      const r = run2('bash', [ICLOUD_SH, 'run', `${user}@main`, `${user}@standby`], { encoding: 'utf8', env: Object.assign({ PATH: process.env.PATH,
+      const r = run2('bash', [ICLOUD_SH, 'run', `${user}@main`, `${user}@standby`], { encoding: 'utf8', env: Object.assign({ PATH: m.safePath,
         HOME: m.home, NHRC_TIMELAPSE_SSH: wrapper, NHRC_TIMELAPSE_DEST: m.dest, NHRC_TIMELAPSE_TODAY: '2026-10-14', NHRC_TIMELAPSE_HOUR: '21' }, CLOCK_ENV) });
       assert.strictEqual(r.status, 0, r.stderr);
       assert.deepStrictEqual(m.logLines(), [`copied 3 days, 9 frames, from ${user}@main to iCloud Drive/NHRC Timelapse`,
@@ -5527,7 +5538,7 @@ test('the Mac\'s script: refuses what it cannot do, schedules 21:30 through its 
   assert.ok(/Usage: bash \S+ install\|run user@pi-address \[user@standby-address\], or: bash \S+ uninstall/.test(r.stderr), r.stderr);
   r = m.exec(['install', 'pihole2']);
   assert.ok(r.status !== 0 && /Give the Pi as user@address/.test(r.stderr), r.stderr);
-  r = m.exec(['install', 'emre@pihole2']);
+  r = m.exec(['install', 'emre@pihole2']);      // macRig's uname says Linux, on a Mac too
   assert.ok(r.status !== 0 && /This part runs on your Mac\./.test(r.stderr), r.stderr);
   const src = fs.readFileSync(ICLOUD_SH, 'utf8');
   // The schedule, as launchd will read it.
@@ -5561,6 +5572,21 @@ test('the Mac\'s script: refuses what it cannot do, schedules 21:30 through its 
   assert.ok(/"\$SSH" -n -i "\$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=20/.test(src));
 });
 
+test('the Mac\'s script under test never reaches the real launchctl, open or osacompile - on a Mac one put its copy in place of the 21:30 job', () => {
+  const m = macRig();
+  for (const tool of ['launchctl', 'open', 'osacompile']) {
+    const t = run2(tool, ['-h'], { encoding: 'utf8', env: { PATH: m.safePath } });
+    assert.ok(t.status === 97 && /a stand-in/.test(t.stderr), `${tool} on the rig's PATH is not its stand-in: ${t.status} ${t.stderr}`);
+  }
+  // Told it is on a Mac, an install still stops at the first of them: no app, no schedule.
+  const darwin = fs.mkdtempSync(path.join(os.tmpdir(), 'nhrc-tl-darwin-'));
+  fs.writeFileSync(path.join(darwin, 'uname'), '#!/bin/sh\necho Darwin\n', { mode: 0o755 });
+  const r = m.exec(['install', 'emre@pihole2'], { PATH: `${darwin}:${m.safePath}` });
+  assert.ok(r.status !== 0 && /osacompile: a stand-in/.test(r.stderr), `the install did not stop at osacompile: ${r.status} ${r.stderr}`);
+  assert.ok(!/launchctl|open:/.test(r.stderr), r.stderr);
+  assert.ok(!fs.existsSync(path.join(m.home, 'Library', 'LaunchAgents', 'com.nhrc.timelapse-to-icloud.plist')), 'a schedule was written');
+});
+
 test('the Mac\'s install, run here with stand-ins for macOS: the key goes on each Pi once, tied to the export; the app copies from both Pis', () => {
   const m = macRig();
   m.standby.day('2026-10-14', '0730');
@@ -5590,7 +5616,7 @@ test('the Mac\'s install, run here with stand-ins for macOS: the key goes on eac
   tool('open', `#!/bin/bash\nexec "${process.execPath}" ${mac}/open.js "$@"\n`);
   tool('nhrc-timelapse-export', `#!/bin/sh\nexec ${POSIX_SH} ${EXPORT_SH} "$@"\n`);
   const piHome = tlDir(), standbyHome = tlDir();
-  const env = { PATH: `${mac}:${process.env.PATH}`, FAKE_SSH_PASSWORD: '1', FAKE_SSH_KEYCHECK: '1', FAKE_HELPER: path.join(mac, 'nhrc-timelapse-export'),
+  const env = { PATH: `${mac}:${m.safePath}`, FAKE_SSH_PASSWORD: '1', FAKE_SSH_KEYCHECK: '1', FAKE_HELPER: path.join(mac, 'nhrc-timelapse-export'),
     FAKE_PI_HOME: piHome, FAKE_PI_HOME_STANDBY: standbyHome, NHRC_TIMELAPSE_TODAY: '2026-10-14', NHRC_TIMELAPSE_HOUR: '21' };
   let r = m.exec(['install', 'emre@pihole2', 'emre@standby'], env);
   assert.strictEqual(r.status, 0, r.stdout + r.stderr);

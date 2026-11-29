@@ -391,8 +391,17 @@ if [ -n "$key" ]; then
 fi
 exec env -u SSH_CONNECTION HOME="$pi/home" PATH="$pi/bin:/usr/bin:/bin" NHRC_HEALTH_ROOT="$pi/root" bash -c "$cmd"`), 0o755);
   write(mac.notify, sh(`printf '%s\\n' "$1" >> "${mac.notes}"`), 0o755);
+  // What only a Mac has, never the real thing: uname says Linux, so an install refuses here as on
+  // GitHub's runner, and launchctl, open and osacompile refuse. Run on a Mac without them, the
+  // install test went through with the real install: launchctl put its copy, from a temporary
+  // folder, in place of that Mac's own hourly check (found 29 Nov 2026).
+  mac.notMac = path.join(base, 'not-mac');
+  write(path.join(mac.notMac, 'uname'), sh('echo Linux'), 0o755);
+  for (const tool of ['launchctl', 'open', 'osacompile']) {
+    write(path.join(mac.notMac, tool), sh(`echo "${tool}: a stand-in - a test may not run the real one" >&2\nexit 97`), 0o755);
+  }
   mac.env = (extra = {}) => Object.assign({
-    PATH: process.env.PATH, HOME: base,
+    PATH: `${mac.notMac}:${process.env.PATH}`, HOME: base,
     NHRC_PICHECK_SUPPORT: mac.support, NHRC_PICHECK_DEST: mac.dest, NHRC_PICHECK_KEY: mac.key,
     NHRC_PICHECK_SSH: mac.ssh, NHRC_PICHECK_HELPER: mac.helper, NHRC_PICHECK_RETRY_SECONDS: '0',
     NHRC_PICHECK_NOTIFY: mac.notify, FAKE_PIS: mac.pis,
@@ -608,12 +617,18 @@ test('install is for the Mac, and checks the Pis\' names before it does anything
   const bad = mac.exec(['install', 'pihole2']);
   assert.notStrictEqual(bad.status, 0);
   assert.ok(bad.stderr.includes('user@address'));
-  const r = mac.exec(['install', PI1]);
-  if (process.platform !== 'darwin') {
-    assert.notStrictEqual(r.status, 0);
-    assert.ok(r.stderr.includes('This part runs on your Mac.'));
-  }
+  const r = mac.exec(['install', PI1]);      // makeMac's uname says Linux, on a Mac too
+  assert.notStrictEqual(r.status, 0);
+  assert.ok(r.stderr.includes('This part runs on your Mac.'), r.stderr);
   assert.ok(!fs.existsSync(mac.helper));
+});
+
+test('the Mac\'s check under test never reaches the real launchctl, open or osacompile - on a Mac one put its copy in place of the hourly job', () => {
+  const env = makeMac().env();
+  for (const tool of ['launchctl', 'open', 'osacompile']) {
+    const t = spawnSync(tool, ['-h'], { encoding: 'utf8', timeout: 10000, env: { PATH: env.PATH } });
+    assert.ok(t.status === 97 && /a stand-in/.test(t.stderr), `${tool} on the rig's PATH is not its stand-in: ${t.status} ${t.stderr}`);
+  }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
