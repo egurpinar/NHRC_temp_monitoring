@@ -21,9 +21,13 @@ home-network addresses, where the repository is on his Mac - are in
   `GOVEE_API_KEY`, `TIMELAPSE_SECRET`), in the Cloudflare Worker's Variables
   and Secrets, and on each Pi in `/opt/nhrc-camera/env`. Tell Emre which one
   to set and where; he enters the value himself.
-- **Emre pushes.** Commit locally once a change is finished and tested, then
-  give him the push steps. GitHub's bot commits water readings every 30
-  minutes, so they start with a pull: `git pull --no-edit`, then `git push`.
+- **Claude pushes** a change once it is finished, tested and committed:
+  `git pull --no-edit` (GitHub's bot commits water readings every 30
+  minutes), then `git push`, then check the Tests run. Never force-push or
+  rewrite history. Where a push carries a big risk, commit locally, say why,
+  and give Emre the push steps instead - for example a test failing beyond
+  the Mac's known failures, a rowing rule or safety wording he has not seen,
+  or anything that could put a secret or a private detail in the history.
 - **The Pis also run Pi-hole, the house's DNS, which matters more than the
   camera.** Camera code must never crash, hang or starve a Pi of memory.
 - **Each Pi has its own Ring login.** Never copy a token file between them.
@@ -41,8 +45,9 @@ home-network addresses, where the repository is on his Mac - are in
   changes must be robust. Run the suites before every commit (see Testing).
 - Commands for him to run must paste safely into Terminal: not indented, one
   per line, no heredocs.
-- After a change, say what changed, how it was tested, the push steps, and
-  anything he must do on a Pi, in Cloudflare or on GitHub.
+- After a change, say what changed, how it was tested, whether it was pushed
+  (if not, why, and the push steps), and anything he must do on a Pi, in
+  Cloudflare or on GitHub.
 
 ## Wording, on the site and in the email (Safety Committee decisions)
 
@@ -111,7 +116,7 @@ colder, only after **three mornings in a row** on the other side of its line.
 
 ## How changes go live
 
-- The website and the email: when Emre pushes to `main` (GitHub Pages).
+- The website and the email: when a push reaches `main` (GitHub Pages).
 - The Worker: Emre pastes `camera/cloudflare_worker.js` into Cloudflare (Edit
   code, Deploy).
 - The Pis: the steps in `camera/README.md` ("After a change to
