@@ -118,7 +118,11 @@ colder, only after **three mornings in a row** on the other side of its line.
 
 - The website and the email: when a push reaches `main` (GitHub Pages).
 - The Worker: Emre pastes `camera/cloudflare_worker.js` into Cloudflare (Edit
-  code, Deploy).
+  code, Deploy). Then Claude checks with the Cloudflare Developer Platform
+  connector that the deployed code is the repository's
+  (`workers_get_worker_code`; the API wraps it in a form-data header and
+  footer). The connector cannot deploy. Use only its list and get tools: its
+  delete tools could remove the R2 bucket the Worker keeps everything in.
 - The Pis: the steps in `camera/README.md` ("After a change to
   `snapshot_service.js` is merged"), on the main Pi and on the standby.
 
