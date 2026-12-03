@@ -6388,6 +6388,29 @@ test('the memory cap, where a kernel enforces one, fits what a live view uses - 
   assert.ok(!/200 MB memory cap|caps the service at 200 MB/.test(md), 'no cap claimed that does not apply');
 });
 
+test('every install in the README holds @eneris/push-receiver at 4.3.1 or later: 4.3.0 cannot decrypt a Ring push', () => {
+  // ring-client-api 14 pins 4.3.0, which logged ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY
+  // for every Ring push once Google changed its key header (found December 2026).
+  const md = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8');
+  const parts = md.split('```');
+  assert.ok(parts.length % 2 === 1, 'every code block in the README is closed');
+  const override = /npm pkg set 'overrides\.@eneris\/push-receiver=(\d+)\.(\d+)\.(\d+)'/;
+  const recentEnough = (m) => Number(m[1]) * 1e6 + Number(m[2]) * 1e3 + Number(m[3]) >= 4003001;
+  const blocks = parts.filter((_, i) => i % 2 === 1).filter(b => b.includes('npm install ring-client-api'));
+  assert.ok(blocks.length >= 2, 'the Pi steps and the Mac fallback both install ring-client-api');
+  for (const b of blocks) {
+    const m = override.exec(b);
+    assert.ok(m && recentEnough(m), `no override to 4.3.1 or later in:\n${b}`);
+    assert.ok(b.indexOf(m[0]) < b.indexOf('npm install ring-client-api'), `the override comes after the install in:\n${b}`);
+  }
+  // Prose that tells someone to install says the override comes first.
+  const paragraphs = parts.filter((_, i) => i % 2 === 0).join('\n').split(/\n\s*\n/);
+  for (const p of paragraphs.filter(p => p.includes('npm install ring-client-api'))) {
+    assert.ok(p.includes('npm pkg set'), `this install skips the override:\n${p}`);
+  }
+  assert.ok(md.includes('ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY'), 'the README says why, so the override is not dropped too soon');
+});
+
 test('a check-in never carries the token or the secret in its body', async () => {
   let body;
   await S.checkIn({ pi: 'main', ringId: S.ringIdentity(ringToken('hid-x')) }, baseCfg,

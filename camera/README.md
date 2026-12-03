@@ -263,6 +263,12 @@ curl -fsSL -o snapshot_service.js \
   https://raw.githubusercontent.com/egurpinar/NHRC_temp_monitoring/main/camera/snapshot_service.js
 
 npm init -y
+# ring-client-api 14 pins @eneris/push-receiver 4.3.0, which cannot decrypt
+# Ring's push messages since Google added a second part to their key header:
+# each one logs ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY and a stack trace. 4.3.1
+# fixes it (see "Supply chain"). Drop this line once ring-client-api asks for
+# 4.3.1 or later itself (v15, in beta, does).
+npm pkg set 'overrides.@eneris/push-receiver=4.3.1'
 # --ignore-scripts skips the ffmpeg binary download, which has no ARMv6 build,
 # and — more importantly — stops package install scripts running arbitrary code
 # on a machine serving DNS. Only video streaming needs ffmpeg; snapshots do not.
@@ -300,8 +306,10 @@ and copy the result across. `--ignore-scripts` means nothing is compiled, so the
 tree is portable:
 
 ```bash
-# on your Mac, in an empty directory
-npm init -y && npm install ring-client-api --ignore-scripts --no-audit --no-fund
+# on your Mac, in an empty directory (the override as in the steps above)
+npm init -y
+npm pkg set 'overrides.@eneris/push-receiver=4.3.1'
+npm install ring-client-api --ignore-scripts --no-audit --no-fund
 rsync -az node_modules package.json emre@pihole2:/opt/nhrc-camera/
 ```
 
@@ -590,7 +598,8 @@ The checks above, before anything is installed: the machine ids, DNS, and
   `/usr/local/bin/node`.
 - **The service** (section 3), with the main Pi's `ring-client-api` version:
   on the main Pi `node -p "require('/opt/nhrc-camera/node_modules/ring-client-api/package.json').version"`,
-  and on the standby `npm install ring-client-api@THAT_VERSION --ignore-scripts --no-audit --no-fund`.
+  and on the standby, after section 3's `npm pkg set` line,
+  `npm install ring-client-api@THAT_VERSION --ignore-scripts --no-audit --no-fund`.
 - **Its own Ring login** (section 4), on the standby, after the machine-id
   check. Then the service's own account, which alone may read it:
 
@@ -1661,6 +1670,25 @@ DNS. Mitigations:
   memory during a live view, which the 200M of the first version did not.
 
 Pin versions and update deliberately rather than automatically.
+
+**`@eneris/push-receiver` is held at 4.3.1** (the `npm pkg set` line in
+section 3). `ring-client-api` always starts it to receive Ring's push
+notifications, which this service never reads, and `ring-client-api` 14 pins
+4.3.0. Since Google's push service began sending its key header as
+`dh=KEY; p256ecdsa=...`, 4.3.0 takes the whole rest of the header for the key,
+so every push failed to decrypt: `ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY` and a
+stack trace in the journal, a pair with each Ring event and a burst whenever
+Google re-sent the ones never acknowledged (58 when a Pi started). Only noise -
+snapshots and the timelapse never used them - but it buried the service's own
+lines. 4.3.1 reads the header's parts by name.
+
+The standby was moved to 4.3.1 on 1 Dec 2026, and the main Pi on 3 Dec, after
+a day of Ring events had failed on the main Pi only. Neither ran npm: the
+package's tarball, checked against the registry's sha512, was unpacked into
+`node_modules/@eneris/push-receiver`, and the override and the lock entry were
+written into `package.json` and `package-lock.json`. The old files are in
+`/opt/nhrc-camera/before-push-receiver-4.3.1/`: moving them back and
+restarting the service is the way back.
 
 ### What this does NOT protect against
 
