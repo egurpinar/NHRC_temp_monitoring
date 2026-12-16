@@ -114,16 +114,18 @@ any moment.
 
 ### After an outage at the boathouse: the readings from the Govee app
 
-When the boathouse internet is down, the sensor cannot report to Govee, and
-Govee says so ("the sensor is offline" on the Worker's `/status`). Nothing is
-recorded then - Govee's last value is not a reading of now. Govee's official
-API, which the Worker reads, gives the current reading only: no history, so
-the readings from the outage cannot be fetched from it afterwards. The Govee
-Home app keeps the sensor's history (20 days on its chart) and exports it to a
-CSV file. Whether the sensor's readings from the outage reach Govee once the
-internet is back is not documented: the app's chart for those hours shows it.
+When the boathouse internet is down, or the sensor is cut off from its hub, the
+sensor cannot report to Govee, and Govee says so ("the sensor is offline" on
+the Worker's `/status`). Nothing is recorded then - Govee's last value is not a
+reading of now. Govee's official API, which the Worker reads, gives the current
+reading only: no history, so the readings from the outage cannot be fetched
+from it afterwards. The Govee Home app keeps the sensor's history (20 days on
+its chart) and exports it to a CSV file. Govee does not document whether the
+readings from an outage reach it afterwards, but both times so far they did:
+after the internet outage of 14-17 November 2026, and after the sensor was cut
+off from its hub for about 20 hours on 14 and 15 December.
 
-If they are there: export the sensor's data from the Govee Home app, then
+Export the sensor's data from the Govee Home app, then
 
 ```
 node scripts/import_govee_export.js ~/Downloads/the-export.csv
@@ -132,15 +134,17 @@ node scripts/import_govee_export.js ~/Downloads/the-export.csv
 says what it would add - one reading per 15 minutes, only in quarter hours that
 `history.json` and the Worker have none for, never changing one already there,
 28-100 °F only, and nothing within two hours of `history.json`'s newest reading
-(the archiver adds there; staying clear of it lets git merge the two). The
-app's export is every 20 minutes, so three quarter hours in four are filled.
-The first, in November 2026, added 1,840 readings: the outage of 14-17
-November, and the hours GitHub's scheduler missed from late August to early
-November. With `--write` it adds them to `history.json`; commit and push
-it, and the website and the email have them. The file's unit (°F or °C) and its
-times (New York's clock, the hour repeated in November included) are read from
-the file; `--unit F|C` and `--tz` are there if it does not say. Or send the
-file to Claude to do it.
+(the archiver adds there; staying clear of it lets git merge the two). An export
+with a reading every 20 minutes (November's) fills three quarter hours in four;
+one every 10 minutes (December's) fills them all. The first, in November 2026,
+added 1,840 readings: the outage of 14-17 November, and the hours GitHub's
+scheduler missed from late August to early November. The second, on 16
+December, added 588: the hours lost on 14 and 15 December (75 readings), and
+the odd quarter hours still missing since 16 September. With `--write` it adds
+them to `history.json`; commit and push it, and the website and the email have
+them. The file's unit (°F or °C) and its times (New York's clock, the hour
+repeated in November included) are read from the file; `--unit F|C` and `--tz`
+are there if it does not say. Or send the file to Claude to do it.
 
 ## On a phone: fast, and with no signal
 
